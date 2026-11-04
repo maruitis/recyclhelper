@@ -1,5 +1,29 @@
 /* Recyclegram — Shares feed */
 
+.shares-title{
+    background-image: linear-gradient(
+        to right,
+        #89F19E 0%,
+        #1C9073 20%, 
+        #154A73 30%, 
+        #0E0973 50%, 
+        #154A73 60%, 
+        #1C9073 70%, 
+        #154A73 80%, 
+        #24E474 90%,
+        #89F19E 100%
+         );
+   
+    -webkit-background-clip: text;
+    color: transparent;
+    font-size: 80px;
+    margin: 0;
+    text-align: center;
+    font-family: "Gasoek one",sans-serif;
+    font-weight: 400;
+    font-style: normal;
+}
+
 .shares-page {
   min-height: 100vh;
   padding-bottom: 48px;

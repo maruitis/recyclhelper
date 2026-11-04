@@ -10,7 +10,7 @@ const VENUE_TYPES = {
     repair:       { label: 'Repair / Buy-back',       color: '#0288d1', icon: '🔧' },
     hazardous:    { label: 'Hazardous Waste Centre',  color: '#c62828', icon: '⚠'  },
     library:      { label: 'Library / Paper Drop',    color: '#388e3c', icon: '📚' },
-    bottle_return:{ label: 'Bottle Return',           color: '#00838f', icon: '🍾' },
+    bottle_return:{ label: 'Bottle Return',           color: '#00838f', icon: '🍾' }
 };
 
 // ── Map item name → query group ──────────────────────────────────────────────
@@ -35,7 +35,7 @@ const ITEM_GROUP_MAP = {
     'batteries':       'batteries',
     'light bulb':      'hazardous',
     'pens':            'plastic',
-    'pencils':         'paper',
+    'pencils':         'paper'
 };
 
 // ── Build item-specific Overpass query ───────────────────────────────────────
@@ -53,7 +53,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `node["vending"="bottle_return"]${ar}`,
             `way["amenity"="recycling"]["recycling:plastic"="yes"]${ar}`,
             `way["recycling_type"="centre"]${ar}`,
-            `relation["amenity"="recycling"]${ar}`,
+            `relation["amenity"="recycling"]${ar}`
         ],
 
         glass: [
@@ -62,7 +62,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `node["recycling_type"="centre"]${ar}`,
             `node["vending"="bottle_return"]${ar}`,
             `way["amenity"="recycling"]["recycling:glass"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
+            `way["recycling_type"="centre"]${ar}`
         ],
 
         metal: [
@@ -72,7 +72,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `node["recycling_type"="centre"]${ar}`,
             `way["amenity"="recycling"]["recycling:metal"="yes"]${ar}`,
             `way["amenity"="recycling"]["recycling:scrap_metal"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
+            `way["recycling_type"="centre"]${ar}`
         ],
 
         paper: [
@@ -89,7 +89,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `way["amenity"="recycling"]["recycling:cardboard"="yes"]${ar}`,
             `way["recycling_type"="centre"]${ar}`,
             `way["shop"="charity"]${ar}`,
-            `way["amenity"="library"]${ar}`,
+            `way["amenity"="library"]${ar}`
         ],
 
         textile_clothes: [
@@ -110,7 +110,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `way["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
             `way["shop"="charity"]${ar}`,
             `way["shop"="second_hand"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
+            `way["recycling_type"="centre"]${ar}`
         ],
 
         textile_shoes: [
@@ -126,7 +126,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `way["amenity"="recycling"]["recycling:shoes"="yes"]${ar}`,
             `way["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
             `way["shop"="charity"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
+            `way["recycling_type"="centre"]${ar}`
         ],
 
         textile_home: [
@@ -140,7 +140,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `way["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
             `way["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
             `way["shop"="charity"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
+            `way["recycling_type"="centre"]${ar}`
         ],
 
         furniture: [
@@ -156,7 +156,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `way["recycling_type"="centre"]${ar}`,
             `way["shop"="charity"]${ar}`,
             `way["shop"="pawnbroker"]${ar}`,
-            `way["shop"="second_hand"]${ar}`,
+            `way["shop"="second_hand"]${ar}`
         ],
 
         electronics: [
@@ -177,7 +177,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `way["amenity"="recycling"]["recycling:electronics"="yes"]${ar}`,
             `way["recycling_type"="centre"]${ar}`,
             `way["shop"="pawnbroker"]${ar}`,
-            `way["shop"="electronics"]${ar}`,
+            `way["shop"="electronics"]${ar}`
         ],
 
         batteries: [
@@ -190,7 +190,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `node["hazmat"="yes"]${ar}`,
             `way["amenity"="recycling"]["recycling:batteries"="yes"]${ar}`,
             `way["recycling_type"="centre"]${ar}`,
-            `way["amenity"="waste_disposal"]${ar}`,
+            `way["amenity"="waste_disposal"]${ar}`
         ],
 
         hazardous: [
@@ -203,7 +203,7 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `node["amenity"="waste_disposal"]["waste"="electrical"]${ar}`,
             `node["hazmat"="yes"]${ar}`,
             `way["recycling_type"="centre"]${ar}`,
-            `way["amenity"="waste_disposal"]${ar}`,
+            `way["amenity"="waste_disposal"]${ar}`
         ],
 
         general: [
@@ -212,8 +212,8 @@ function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
             `node["amenity"="waste_disposal"]["waste"!="dog_excrement"]${ar}`,
             `way["amenity"="recycling"]${ar}`,
             `way["recycling_type"="centre"]${ar}`,
-            `relation["amenity"="recycling"]${ar}`,
-        ],
+            `relation["amenity"="recycling"]${ar}`
+        ]
     };
 
     const clauses = CLAUSES[group] || CLAUSES.general;
