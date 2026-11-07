@@ -1518,6 +1518,30 @@ transform: translateY(-395px) translateX(530px);
     margin: 0;
 }
 
+.bin-card-material {
+    font-family: "Jaldi", sans-serif;
+    font-size: 14px;
+    color: #0C365F;
+    margin: 0;
+}
+.bin-card-material-hint {
+    font-style: italic;
+    color: #5e7a68;
+    opacity: 0.85;
+}
+
+.bin-card-warn {
+    font-family: "Jaldi", sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    color: #8a4b00;
+    background: #fff1d6;
+    border: 1px solid #f0c27a;
+    border-radius: 10px;
+    padding: 4px 10px;
+    margin: 2px 0;
+}
+
 .material-card {
     border-radius: 18px;
     padding: 10px 14px;
@@ -3404,6 +3428,8 @@ nav {
 [data-theme="dark"] .bin-country-select:focus { box-shadow: 0 0 32px 8px rgba(200,120,255,0.65); }
 [data-theme="dark"] .bin-prompt     { color: #9070c0; }
 [data-theme="dark"] .bin-card-name  { color: #e8d8ff; }
+[data-theme="dark"] .bin-card-material { color: #e8d8ff; }
+[data-theme="dark"] .bin-card-warn { color: #ffd9a0; background: rgba(120,60,0,0.35); border-color: rgba(240,170,80,0.5); }
 [data-theme="dark"] .bin-card-sub   { color: #a8d090; }
 [data-theme="dark"] .bin-card-note  { color: #c0b8d8; }
 [data-theme="dark"] .mat-abbr-circle {

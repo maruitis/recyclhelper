@@ -528,53 +528,57 @@ const itemDatabase = {
 };
 
 /* ══════════════════════ MATERIAL GROUPS ══════════════════════ */
+/*  bin     → which waste stream this material goes to (key in ITEM_BIN_DB,
+ *            js/itembin.js). Can differ from the item's own group, e.g.
+ *            borosilicate glass is NOT accepted in the glass bank.
+ *  binNote → universal tip shown under the bin for this material.       */
 const materialGroups = {
     "plastic": [
-        { name: "Polyethylene",       abbr: "PET",  use: "Beverage containers", feel: "Smooth/Clear"      },
-        { name: "High-Density Poly",  abbr: "HDPE", use: "Jug containers",      feel: "Waxy/Opaque"       },
-        { name: "Polypropylene",      abbr: "PP",   use: "Caps/Trays",          feel: "Hard/Tough"        },
-        { name: "Polystyrene",        abbr: "PS",   use: "Foam/Cutlery",        feel: "Brittle"           }
+        { name: "Polyethylene",       abbr: "PET",  use: "Beverage containers", feel: "Smooth/Clear",  bin: "plastic", binNote: "Empty, rinse and squash the bottle. Put the cap back on only if your area asks for it." },
+        { name: "High-Density Poly",  abbr: "HDPE", use: "Jug containers",      feel: "Waxy/Opaque",   bin: "plastic", binNote: "Rinse jugs and tubs. Widely accepted with plastic packaging." },
+        { name: "Polypropylene",      abbr: "PP",   use: "Caps/Trays",          feel: "Hard/Tough",    bin: "plastic", binNote: "Scrape out food leftovers. Tubs, trays and caps are all fine." },
+        { name: "Polystyrene",        abbr: "PS",   use: "Foam/Cutlery",        feel: "Brittle",       bin: "general", binNote: "Most areas don't recycle polystyrene. Large clean foam blocks can often go to a recycling centre." }
     ],
     "textile": [
-        { name: "Cotton",     abbr: "CO", use: "Shirts",      feel: "Soft"          },
-        { name: "Polyester",  abbr: "PL", use: "Sportswear",  feel: "Synthetic"     },
-        { name: "Wool",       abbr: "WO", use: "Sweaters",    feel: "Rough/Warm"    },
-        { name: "Nylon",      abbr: "PA", use: "Activewear",  feel: "Strong/Smooth" }
+        { name: "Cotton",     abbr: "CO", use: "Shirts",      feel: "Soft",          bin: "textile", binNote: "Clean, dry cotton is ideal for donation or fibre recycling." },
+        { name: "Polyester",  abbr: "PL", use: "Sportswear",  feel: "Synthetic",     bin: "textile", binNote: "Textile banks take worn-out synthetics too. Bag them so they stay dry." },
+        { name: "Wool",       abbr: "WO", use: "Sweaters",    feel: "Rough/Warm",    bin: "textile", binNote: "Wool is valuable for re-spinning. Donate it even if it has holes." },
+        { name: "Nylon",      abbr: "PA", use: "Activewear",  feel: "Strong/Smooth", bin: "textile", binNote: "Tights and nylon activewear can also go to brand take-back schemes." }
     ],
     "paper": [
-        { name: "Cellulose",   abbr: "PAP", use: "Writing paper",   feel: "Thin/Fibrous" },
-        { name: "Corrugated",  abbr: "RES", use: "Shipping boxes",  feel: "Thick/Ribbed" },
-        { name: "Glossy",      abbr: "GLS", use: "Magazines",       feel: "Slick/Shiny"  },
-        { name: "Kraft",       abbr: "KFT", use: "Grocery bags",    feel: "Coarse/Brown" }
+        { name: "Cellulose",   abbr: "PAP", use: "Writing paper",   feel: "Thin/Fibrous", bin: "paper", binNote: "Keep it dry and clean. Shredded paper should go in a paper bag." },
+        { name: "Corrugated",  abbr: "RES", use: "Shipping boxes",  feel: "Thick/Ribbed", bin: "paper", binNote: "Flatten boxes and remove tape. Greasy pizza boxes go in general waste." },
+        { name: "Glossy",      abbr: "GLS", use: "Magazines",       feel: "Slick/Shiny",  bin: "paper", binNote: "Magazines are fine. Metallic or laminated wrapping paper is not, so put that in general waste." },
+        { name: "Kraft",       abbr: "KFT", use: "Grocery bags",    feel: "Coarse/Brown", bin: "paper", binNote: "Remove rope or plastic handles before recycling." }
     ],
     "wood": [
-        { name: "Softwood", abbr: "SW", use: "Construction",    feel: "Light/Fragile"  },
-        { name: "Hardwood",  abbr: "HW", use: "Furniture",       feel: "Heavy/Dense"    },
-        { name: "Plywood",   abbr: "PW", use: "Cabinets",        feel: "Layered"        },
-        { name: "Bamboo",    abbr: "BB", use: "Sustainable tools", feel: "Smooth/Strong" }
+        { name: "Softwood", abbr: "SW", use: "Construction",      feel: "Light/Fragile", bin: "wood",    binNote: "Untreated wood is recycled into chipboard or biomass." },
+        { name: "Hardwood", abbr: "HW", use: "Furniture",         feel: "Heavy/Dense",   bin: "wood",    binNote: "Solid furniture in good shape can be donated instead." },
+        { name: "Plywood",  abbr: "PW", use: "Cabinets",          feel: "Layered",       bin: "wood",    binNote: "Glued or painted wood is treated waste. Never burn it or compost it." },
+        { name: "Bamboo",   abbr: "BB", use: "Sustainable tools", feel: "Smooth/Strong", bin: "general", binNote: "Small bamboo items (brushes, cutlery) go in general waste. Remove bristles and metal first." }
     ],
     "glass": [
-        { name: "Borosilicate", abbr: "BOR", use: "Lab/Kitchen",  feel: "Heat resistant"      },
-        { name: "Soda-Lime",    abbr: "SL",  use: "Bottles/Jars", feel: "Fragile/Common"      },
-        { name: "Lead Glass",   abbr: "PB",  use: "Crystalware",  feel: "Heavy/Clear"         },
-        { name: "Tempered",     abbr: "TG",  use: "Windows",      feel: "Safety-strengthened" }
+        { name: "Borosilicate", abbr: "BOR", use: "Lab/Kitchen",  feel: "Heat resistant",      bin: "general", binNote: "Heat-resistant glass melts at a higher temperature, so never put it in the glass bank." },
+        { name: "Soda-Lime",    abbr: "SL",  use: "Bottles/Jars", feel: "Fragile/Common",      bin: "glass",   binNote: "Remove lids and rinse. Sort by colour where the bank asks for it." },
+        { name: "Lead Glass",   abbr: "PB",  use: "Crystalware",  feel: "Heavy/Clear",         bin: "general", binNote: "Crystal contains lead and contaminates bottle glass. Wrap it safely and put it in general waste." },
+        { name: "Tempered",     abbr: "TG",  use: "Windows",      feel: "Safety-strengthened", bin: "general", binNote: "Not accepted in glass banks. Large panes go to a recycling centre." }
     ],
     "electronics": [
-        { name: "Lithium",  abbr: "Li", use: "Batteries",  feel: "Metallic"         },
-        { name: "Silicon",  abbr: "Si", use: "Microchips", feel: "Glassy/Brittle"   },
-        { name: "Copper",   abbr: "Cu", use: "Wiring",     feel: "Flexible/Metallic"},
-        { name: "Aluminum", abbr: "Al", use: "Casings",    feel: "Cold/Silver"      }
+        { name: "Lithium",  abbr: "Li", use: "Batteries",  feel: "Metallic",          bin: "special",     binNote: "Lithium batteries are a fire risk. Tape the terminals and never put them in household bins." },
+        { name: "Silicon",  abbr: "Si", use: "Microchips", feel: "Glassy/Brittle",    bin: "electronics", binNote: "Circuit boards contain precious metals and are recovered at e-waste centres." },
+        { name: "Copper",   abbr: "Cu", use: "Wiring",     feel: "Flexible/Metallic", bin: "electronics", binNote: "Cables and chargers count as e-waste, not metal packaging." },
+        { name: "Aluminum", abbr: "Al", use: "Casings",    feel: "Cold/Silver",       bin: "electronics", binNote: "Device casings go with the device to e-waste. Don't take it apart." }
     ],
     "metal": [
-        { name: "Steel",     abbr: "ST",  use: "Food tins",    feel: "Hard/Magnetic"  },
-        { name: "Aluminium", abbr: "ALU", use: "Drink cans",   feel: "Light/Soft"     },
-        { name: "Tin",       abbr: "TIN", use: "Coatings",     feel: "Shiny/Thin"     },
-        { name: "Iron",      abbr: "FE",  use: "Construction", feel: "Heavy/Dull"     }
+        { name: "Steel",     abbr: "ST",  use: "Food tins",    feel: "Hard/Magnetic", bin: "metal", binNote: "Rinse tins. You can push the lid inside the can for safety." },
+        { name: "Aluminium", abbr: "ALU", use: "Drink cans",   feel: "Light/Soft",    bin: "metal", binNote: "Aluminium can be recycled forever. Check for a deposit-return scheme first." },
+        { name: "Tin",       abbr: "TIN", use: "Coatings",     feel: "Shiny/Thin",    bin: "metal", binNote: "Tin-plated packaging is recycled together with steel cans." },
+        { name: "Iron",      abbr: "FE",  use: "Construction", feel: "Heavy/Dull",    bin: "scrap", binNote: "Non-packaging iron (tools, pipes, pans) is scrap metal, not a packaging-bin item." }
     ],
     "special": [
-        { name: "Alkaline", abbr: "Alk", use: "AA Batteries",  feel: "Heavy/Cylindrical" },
-        { name: "Zinc",     abbr: "Zn",  use: "Casing",        feel: "Dull metal"        },
-        { name: "Nickel",   abbr: "Ni",  use: "Rechargeables", feel: "Shiny"             },
-        { name: "Cadmium",  abbr: "Cd",  use: "Industrial",    feel: "Heavy metal"       }
+        { name: "Alkaline", abbr: "Alk", use: "AA Batteries",  feel: "Heavy/Cylindrical", bin: "special", binNote: "Most shops that sell batteries have a free collection box." },
+        { name: "Zinc",     abbr: "Zn",  use: "Casing",        feel: "Dull metal",        bin: "special", binNote: "Zinc-carbon and zinc-air (hearing aid) cells go in battery collection." },
+        { name: "Nickel",   abbr: "Ni",  use: "Rechargeables", feel: "Shiny",             bin: "special", binNote: "NiMH rechargeables are fully recyclable. Tape the terminals first." },
+        { name: "Cadmium",  abbr: "Cd",  use: "Industrial",    feel: "Heavy metal",       bin: "special", binNote: "Cadmium is highly toxic. Hazardous waste collection only." }
     ]
 };

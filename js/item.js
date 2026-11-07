@@ -127,6 +127,8 @@ materials.forEach(m => {
         document.querySelectorAll('.material-card').forEach(c => c.classList.remove('active'));
         card.classList.add('active');
         localStorage.setItem('selectedMaterial', m.name);
+        // update the bin for this material
+        if (typeof updateBinForMaterial === 'function') updateBinForMaterial(m.name);
         checkIfReady();
     };
     grid.appendChild(card);
