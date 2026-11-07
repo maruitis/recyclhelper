@@ -1,4 +1,39 @@
-let mapInstance = null;
+// ════════════════════════════════════════════════════════════
+//  DROP-OFF MAP  ·  js/map.js   (used on recycle.html)
+//
+//  FLOW
+//  1. Address → coordinates
+//       • picked from autofill (Photon, typo-tolerant) → no extra lookup
+//       • "📍" button → browser geolocation
+//       • typed + Enter → Photon results re-ranked against the typed words
+//         (typos + missing accents allowed), then Nominatim, then a relaxed
+//         retry; unsure matches show "Did you mean…" buttons
+//  2. Coordinates → drop-off points (Overpass / OpenStreetMap)
+//       • one query per radius step (2.5 km → 8 km → 25 km)
+//       • a backup Overpass server starts if the main one is slow
+//       • if Overpass hasn't answered in 3 s, quick results from Nominatim
+//         are shown; the full Overpass list replaces them when it arrives
+//       • results cached in localStorage for 24 h → repeat searches are instant
+//       • nothing for this item → falls back to general recycling points
+//  3. Walking distances (FOSSGIS OSRM foot router) refine the ranking.
+//       Markers appear straight away with estimates, then update.
+// ════════════════════════════════════════════════════════════
+
+let mapInstance   = null;
+let resultsLayer  = null;
+let searchCounter = 0;          // lets an old search be ignored if a new one starts
+let pickedPlace   = null;       // place chosen from autofill / geolocation
+
+const DEFAULT_CENTER = [56.9460, 24.1059];   // Riga
+const CACHE_PREFIX   = 'rh_map:';
+const CACHE_TTL_MS   = 24 * 60 * 60 * 1000;
+const RADIUS_STEPS   = [2500, 8000, 25000];
+
+const OVERPASS_ENDPOINTS = [
+    'https://overpass-api.de/api/interpreter',
+    'https://overpass.private.coffee/api/interpreter',
+    'https://overpass.kumi.systems/api/interpreter'
+];
 
 // ── Venue type display config ────────────────────────────────────────────────
 const VENUE_TYPES = {
@@ -38,186 +73,584 @@ const ITEM_GROUP_MAP = {
     'pencils':         'paper'
 };
 
-// ── Build item-specific Overpass query ───────────────────────────────────────
-function buildItemOverpassQuery(itemName, lat, lon, radius = 5000) {
-    const group = ITEM_GROUP_MAP[itemName] || 'general';
-    const ar = `(around:${radius},${lat},${lon})`;
+const GROUP_LABELS = {
+    plastic: 'plastic', glass: 'glass', metal: 'metal', paper: 'paper',
+    textile_clothes: 'clothes', textile_shoes: 'shoes', textile_home: 'home textiles',
+    furniture: 'furniture', electronics: 'electronics', batteries: 'batteries',
+    hazardous: 'hazardous waste', general: 'recyclables'
+};
 
-    const CLAUSES = {
+// ── OSM filters per group (each is queried as nwr = nodes, ways, relations) ─
+const GROUP_FILTERS = {
+    plastic: [
+        '["amenity"="recycling"]["recycling:plastic"="yes"]',
+        '["amenity"="recycling"]["recycling:plastic_bottles"="yes"]',
+        '["amenity"="recycling"]["recycling:plastic_packaging"="yes"]',
+        '["recycling_type"="centre"]',
+        '["vending"="bottle_return"]'
+    ],
+    glass: [
+        '["amenity"="recycling"]["recycling:glass"="yes"]',
+        '["amenity"="recycling"]["recycling:glass_bottles"="yes"]',
+        '["recycling_type"="centre"]',
+        '["vending"="bottle_return"]'
+    ],
+    metal: [
+        '["amenity"="recycling"]["recycling:cans"="yes"]',
+        '["amenity"="recycling"]["recycling:scrap_metal"="yes"]',
+        '["amenity"="recycling"]["recycling:metal"="yes"]',
+        '["recycling_type"="centre"]'
+    ],
+    paper: [
+        '["amenity"="recycling"]["recycling:paper"="yes"]',
+        '["amenity"="recycling"]["recycling:cardboard"="yes"]',
+        '["amenity"="recycling"]["recycling:books"="yes"]',
+        '["amenity"="recycling"]["recycling:magazines"="yes"]',
+        '["recycling_type"="centre"]',
+        '["amenity"="library"]',
+        '["shop"="books"]["second_hand"="yes"]',
+        '["shop"="second_hand"]["books"="yes"]',
+        '["shop"="charity"]'
+    ],
+    textile_clothes: [
+        '["amenity"="recycling"]["recycling:clothes"="yes"]',
+        '["amenity"="recycling"]["recycling:textiles"="yes"]',
+        '["amenity"="recycling"]["recycling:shoes"="yes"]',
+        '["recycling_type"="centre"]',
+        '["shop"="charity"]',
+        '["shop"="clothes"]["second_hand"="yes"]',
+        '["shop"="second_hand"]',
+        '["shop"="vintage"]',
+        '["shop"="consignment"]',
+        '["amenity"="animal_shelter"]',
+        '["social_facility"="shelter"]',
+        '["social_facility"="clothing_bank"]'
+    ],
+    textile_shoes: [
+        '["amenity"="recycling"]["recycling:shoes"="yes"]',
+        '["amenity"="recycling"]["recycling:clothes"="yes"]',
+        '["amenity"="recycling"]["recycling:textiles"="yes"]',
+        '["recycling_type"="centre"]',
+        '["shop"="charity"]',
+        '["shop"="shoes"]["second_hand"="yes"]',
+        '["shop"="second_hand"]',
+        '["social_facility"="shelter"]',
+        '["social_facility"="clothing_bank"]'
+    ],
+    textile_home: [
+        '["amenity"="recycling"]["recycling:textiles"="yes"]',
+        '["amenity"="recycling"]["recycling:clothes"="yes"]',
+        '["recycling_type"="centre"]',
+        '["shop"="charity"]',
+        '["amenity"="animal_shelter"]',
+        '["social_facility"="shelter"]',
+        '["social_facility"="clothing_bank"]'
+    ],
+    furniture: [
+        '["amenity"="recycling"]["recycling:furniture"="yes"]',
+        '["amenity"="recycling"]["recycling:wood"="yes"]',
+        '["recycling_type"="centre"]',
+        '["shop"="charity"]',
+        '["shop"="furniture"]["second_hand"="yes"]',
+        '["shop"="second_hand"]',
+        '["shop"="pawnbroker"]',
+        '["shop"="antiques"]'
+    ],
+    electronics: [
+        '["amenity"="recycling"]["recycling:electronics"="yes"]',
+        '["amenity"="recycling"]["recycling:small_appliances"="yes"]',
+        '["amenity"="recycling"]["recycling:computers"="yes"]',
+        '["amenity"="recycling"]["recycling:electrical_appliances"="yes"]',
+        '["recycling_type"="centre"]',
+        '["repair"="electronics"]',
+        '["craft"="electronics_repair"]',
+        '["shop"="electronics"]["repair"="yes"]',
+        '["shop"="mobile_phone"]["repair"="yes"]',
+        '["shop"="computer_repair"]',
+        '["shop"="pawnbroker"]',
+        '["shop"="second_hand"]["electronics"="yes"]',
+        '["shop"="electronics"]["second_hand"="yes"]'
+    ],
+    batteries: [
+        '["amenity"="recycling"]["recycling:batteries"="yes"]',
+        '["recycling_type"="centre"]',
+        '["amenity"="waste_disposal"]["waste"="hazardous"]',
+        '["amenity"="waste_disposal"]["waste"="batteries"]',
+        '["hazmat"="yes"]'
+    ],
+    hazardous: [
+        '["amenity"="recycling"]["recycling:light_bulbs"="yes"]',
+        '["amenity"="recycling"]["recycling:fluorescent_tubes"="yes"]',
+        '["amenity"="recycling"]["recycling:batteries"="yes"]',
+        '["amenity"="recycling"]["recycling:electrical_appliances"="yes"]',
+        '["recycling_type"="centre"]',
+        '["amenity"="waste_disposal"]["waste"="hazardous"]',
+        '["amenity"="waste_disposal"]["waste"="electrical"]',
+        '["hazmat"="yes"]'
+    ],
+    general: [
+        '["amenity"="recycling"]',
+        '["recycling_type"="centre"]'
+    ]
+};
 
-        plastic: [
-            `node["amenity"="recycling"]["recycling:plastic"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:plastic_bottles"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:plastic_packaging"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["vending"="bottle_return"]${ar}`,
-            `way["amenity"="recycling"]["recycling:plastic"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `relation["amenity"="recycling"]${ar}`
-        ],
+// Tags that prove a place accepts this group (used to rank + label results)
+const EXACT_TAGS = {
+    plastic:         ['recycling:plastic', 'recycling:plastic_bottles', 'recycling:plastic_packaging'],
+    glass:           ['recycling:glass', 'recycling:glass_bottles'],
+    metal:           ['recycling:cans', 'recycling:scrap_metal', 'recycling:metal'],
+    paper:           ['recycling:paper', 'recycling:cardboard', 'recycling:books', 'recycling:magazines'],
+    textile_clothes: ['recycling:clothes', 'recycling:textiles'],
+    textile_shoes:   ['recycling:shoes', 'recycling:clothes'],
+    textile_home:    ['recycling:textiles', 'recycling:clothes'],
+    furniture:       ['recycling:furniture', 'recycling:wood'],
+    electronics:     ['recycling:electronics', 'recycling:small_appliances', 'recycling:computers', 'recycling:electrical_appliances'],
+    batteries:       ['recycling:batteries'],
+    hazardous:       ['recycling:light_bulbs', 'recycling:fluorescent_tubes'],
+    general:         []
+};
 
-        glass: [
-            `node["amenity"="recycling"]["recycling:glass"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:glass_bottles"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["vending"="bottle_return"]${ar}`,
-            `way["amenity"="recycling"]["recycling:glass"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`
-        ],
+function isExactMatch(tags, group) {
+    if (group === 'glass' || group === 'plastic') {
+        if (tags.vending === 'bottle_return') return true;
+    }
+    if (group === 'batteries' && tags.amenity === 'waste_disposal') return true;
+    return (EXACT_TAGS[group] || []).some(k => tags[k] === 'yes');
+}
 
-        metal: [
-            `node["amenity"="recycling"]["recycling:cans"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:scrap_metal"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:metal"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `way["amenity"="recycling"]["recycling:metal"="yes"]${ar}`,
-            `way["amenity"="recycling"]["recycling:scrap_metal"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`
-        ],
+// ── Small helpers ────────────────────────────────────────────────────────────
+function esc(str) {
+    return String(str ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
-        paper: [
-            `node["amenity"="recycling"]["recycling:paper"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:cardboard"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:books"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:magazines"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["amenity"="library"]${ar}`,
-            `node["shop"="books"]["second_hand"="yes"]${ar}`,
-            `node["shop"="second_hand"]["books"="yes"]${ar}`,
-            `node["shop"="charity"]${ar}`,
-            `way["amenity"="recycling"]["recycling:paper"="yes"]${ar}`,
-            `way["amenity"="recycling"]["recycling:cardboard"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `way["shop"="charity"]${ar}`,
-            `way["amenity"="library"]${ar}`
-        ],
+function cacheGet(key) {
+    try {
+        const raw = localStorage.getItem(CACHE_PREFIX + key);
+        if (!raw) return null;
+        const { t, v } = JSON.parse(raw);
+        if (Date.now() - t > CACHE_TTL_MS) { localStorage.removeItem(CACHE_PREFIX + key); return null; }
+        return v;
+    } catch (_) { return null; }
+}
 
-        textile_clothes: [
-            `node["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:shoes"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["shop"="charity"]${ar}`,
-            `node["shop"="clothes"]["second_hand"="yes"]${ar}`,
-            `node["shop"="second_hand"]${ar}`,
-            `node["shop"="vintage"]${ar}`,
-            `node["shop"="consignment"]${ar}`,
-            `node["amenity"="animal_shelter"]${ar}`,
-            `node["social_facility"="shelter"]${ar}`,
-            `node["social_facility"="clothing_bank"]${ar}`,
-            `node["amenity"="social_facility"]["social_facility"="shelter"]${ar}`,
-            `way["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
-            `way["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
-            `way["shop"="charity"]${ar}`,
-            `way["shop"="second_hand"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`
-        ],
+function cacheSet(key, value) {
+    const write = () => localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ t: Date.now(), v: value }));
+    try { write(); }
+    catch (_) {
+        // Storage full → drop old map cache entries and try once more
+        try {
+            Object.keys(localStorage).filter(k => k.startsWith(CACHE_PREFIX + 'ov:')).forEach(k => localStorage.removeItem(k));
+            write();
+        } catch (__) { /* ignore */ }
+    }
+}
 
-        textile_shoes: [
-            `node["amenity"="recycling"]["recycling:shoes"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["shop"="charity"]${ar}`,
-            `node["shop"="shoes"]["second_hand"="yes"]${ar}`,
-            `node["shop"="second_hand"]${ar}`,
-            `node["social_facility"="shelter"]${ar}`,
-            `node["social_facility"="clothing_bank"]${ar}`,
-            `way["amenity"="recycling"]["recycling:shoes"="yes"]${ar}`,
-            `way["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
-            `way["shop"="charity"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`
-        ],
+async function fetchJSON(url, options = {}, timeoutMs = 8000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    if (options.signal) options.signal.addEventListener('abort', () => ctrl.abort());
+    try {
+        const res = await fetch(url, { ...options, signal: ctrl.signal });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return await res.json();
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
-        textile_home: [
-            `node["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["shop"="charity"]${ar}`,
-            `node["amenity"="animal_shelter"]${ar}`,
-            `node["social_facility"="shelter"]${ar}`,
-            `node["social_facility"="clothing_bank"]${ar}`,
-            `way["amenity"="recycling"]["recycling:textiles"="yes"]${ar}`,
-            `way["amenity"="recycling"]["recycling:clothes"="yes"]${ar}`,
-            `way["shop"="charity"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`
-        ],
+// ── Get current item from URL or localStorage ────────────────────────────────
+function getCurrentItem() {
+    try {
+        const params = new URLSearchParams(window.location.search);
+        return (params.get('item') || localStorage.getItem('currentItem') || '').toLowerCase();
+    } catch (_) { return ''; }
+}
 
-        furniture: [
-            `node["amenity"="recycling"]["recycling:furniture"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:wood"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["shop"="charity"]${ar}`,
-            `node["shop"="furniture"]["second_hand"="yes"]${ar}`,
-            `node["shop"="second_hand"]["furniture"="yes"]${ar}`,
-            `node["shop"="second_hand"]${ar}`,
-            `node["shop"="pawnbroker"]${ar}`,
-            `node["shop"="antiques"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `way["shop"="charity"]${ar}`,
-            `way["shop"="pawnbroker"]${ar}`,
-            `way["shop"="second_hand"]${ar}`
-        ],
+// Item group, refined by the material chosen on item.html
+// (e.g. a laptop's Lithium battery → battery drop-offs)
+function getSearchGroup(itemName) {
+    let group = ITEM_GROUP_MAP[itemName] || 'general';
+    try {
+        const item = typeof itemDatabase !== 'undefined' ? itemDatabase[itemName] : null;
+        const mats = item && typeof materialGroups !== 'undefined' ? materialGroups[item.group] : null;
+        const mat  = mats && mats.find(m => m.name === localStorage.getItem('selectedMaterial'));
+        if (mat?.bin === 'special') group = 'batteries';
+        if (mat?.bin === 'scrap')   group = 'metal';
+    } catch (_) {}
+    return group;
+}
 
-        electronics: [
-            `node["amenity"="recycling"]["recycling:electronics"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:small_appliances"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:computers"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:electrical_appliances"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["repair"="electronics"]${ar}`,
-            `node["craft"="electronics_repair"]${ar}`,
-            `node["shop"="electronics"]["repair"="yes"]${ar}`,
-            `node["shop"="mobile_phone"]["repair"="yes"]${ar}`,
-            `node["shop"="computer_repair"]${ar}`,
-            `node["shop"="pawnbroker"]${ar}`,
-            `node["shop"="second_hand"]["electronics"="yes"]${ar}`,
-            `node["shop"="electronics"]["second_hand"="yes"]${ar}`,
-            `node["shop"="charity"]${ar}`,
-            `way["amenity"="recycling"]["recycling:electronics"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `way["shop"="pawnbroker"]${ar}`,
-            `way["shop"="electronics"]${ar}`
-        ],
+// ════════════════════════════════════════════════════════════
+//  GEOCODING (address → coordinates)
+// ════════════════════════════════════════════════════════════
 
-        batteries: [
-            `node["amenity"="recycling"]["recycling:batteries"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:small_appliances"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["amenity"="waste_disposal"]["waste"="hazardous"]${ar}`,
-            `node["amenity"="waste_disposal"]["waste"="batteries"]${ar}`,
-            `node["amenity"="waste_disposal"]["recycling:batteries"="yes"]${ar}`,
-            `node["hazmat"="yes"]${ar}`,
-            `way["amenity"="recycling"]["recycling:batteries"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `way["amenity"="waste_disposal"]${ar}`
-        ],
+// ── Fuzzy text helpers (accents ignored, typos allowed) ──────────────────────
+function normText(s) {
+    return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss');
+}
+function textTokens(s) {
+    return normText(s).split(/[^a-z0-9]+/).filter(Boolean);
+}
+// Edit distance where swapping two letters ("rgia" ↔ "riga") counts as one typo
+function typoDistance(a, b) {
+    const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++) {
+        for (let j = 1; j <= b.length; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+                d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    return d[a.length][b.length];
+}
+function tokenMatches(qt, words) {
+    if (words.includes(qt)) return 1;
+    if (/\d/.test(qt)) return 0;                       // house numbers must match exactly
+    const max = qt.length <= 3 ? 0 : qt.length <= 5 ? 1 : 2;
+    return words.some(w => typoDistance(qt, w) <= max || (qt.length >= 4 && w.startsWith(qt))) ? 0.8 : 0;
+}
+// How well a found place fits what was typed → { score, missed }
+function placeMatch(query, place) {
+    const words = textTokens(`${place.main} ${place.sub} ${place.name || ''}`);
+    let score = 0, missed = 0;
+    for (const qt of textTokens(query)) {
+        const m = tokenMatches(qt, words);
+        if (m) score += m; else missed++;
+    }
+    return { score, missed };
+}
 
-        hazardous: [
-            `node["amenity"="recycling"]["recycling:light_bulbs"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:fluorescent_tubes"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:batteries"="yes"]${ar}`,
-            `node["amenity"="recycling"]["recycling:electrical_appliances"="yes"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["amenity"="waste_disposal"]["waste"="hazardous"]${ar}`,
-            `node["amenity"="waste_disposal"]["waste"="electrical"]${ar}`,
-            `node["hazmat"="yes"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `way["amenity"="waste_disposal"]${ar}`
-        ],
+// Photon (komoot): fast, typo-tolerant, made for autocomplete
+async function photonSearch(query, limit = 5, signal) {
+    let url = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=${limit}`;
+    const c = mapInstance ? mapInstance.getCenter() : null;
+    if (c) url += `&lat=${c.lat.toFixed(3)}&lon=${c.lng.toFixed(3)}`;
+    const data = await fetchJSON(url, { signal }, 6000);
+    const seen = new Set();
+    const qWords = textTokens(query).filter(t => t.length >= 3);
+    return (data.features || []).map(f => {
+        const p = f.properties || {};
+        const street = [p.street, p.housenumber].filter(Boolean).join(' ');
+        // Show the place name first only when the user typed it (e.g. "Origo");
+        // otherwise the street address is what they're looking for.
+        const typedName = p.name && textTokens(p.name).some(t => qWords.some(q => tokenMatches(q, [t])));
+        const main = street
+            ? (typedName && p.name !== street ? `${p.name}, ${street}` : street)
+            : (p.name || p.city || p.country || query);
+        const city = p.city || p.town || p.village || p.district || p.county || '';
+        const sub  = [p.postcode, city !== main ? city : '', p.country].filter(Boolean).join(', ');
+        return { lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0], main, sub, name: p.name || '' };
+    }).filter(p => {
+        const k = (p.main + '|' + p.sub).toLowerCase();
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+    });
+}
 
-        general: [
-            `node["amenity"="recycling"]${ar}`,
-            `node["recycling_type"="centre"]${ar}`,
-            `node["amenity"="waste_disposal"]["waste"!="dog_excrement"]${ar}`,
-            `way["amenity"="recycling"]${ar}`,
-            `way["recycling_type"="centre"]${ar}`,
-            `relation["amenity"="recycling"]${ar}`
-        ]
+// Nominatim asks for max 1 request per second → space our calls out
+let lastNominatimCall = 0;
+async function nominatimTurn() {
+    const wait = lastNominatimCall + 1100 - Date.now();
+    lastNominatimCall = Math.max(Date.now(), lastNominatimCall + 1100);
+    if (wait > 0) await new Promise(r => setTimeout(r, wait));
+}
+
+// Nominatim: strict but very complete — used as the backup
+async function nominatimSearch(query, limit = 3) {
+    await nominatimTurn();
+    const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=jsonv2&limit=${limit}&addressdetails=1`;
+    const data = await fetchJSON(url, { headers: { 'Accept-Language': 'en' } }, 8000);
+    return (data || []).map(r => {
+        const a = r.address || {};
+        const street = [a.road, a.house_number].filter(Boolean).join(' ');
+        const city = a.city || a.town || a.village || a.municipality || a.county || '';
+        return {
+            lat: parseFloat(r.lat), lon: parseFloat(r.lon),
+            main: street || r.name || r.display_name.split(',')[0],
+            sub: [a.postcode, city, a.country].filter(Boolean).join(', ')
+        };
+    });
+}
+
+// Tries several ways to understand what was typed.
+// Returns { lat, lon, main, sub, approximate, alternatives[] } or null.
+async function geocode(query) {
+    const key = 'geo2:' + query.toLowerCase();
+    const cached = cacheGet(key);
+    if (cached) return cached;
+
+    // 1. Photon gives several candidates → re-rank them against what was typed
+    let photon = [];
+    try { photon = await photonSearch(query, 8); } catch (_) {}
+    const ranked = photon
+        .map((p, i) => ({ ...p, ...placeMatch(query, p), i }))
+        .sort((a, b) => a.missed - b.missed || b.score - a.score || a.i - b.i);
+
+    // Other candidates in a different town/postcode (e.g. the same street in another city)
+    const alternativesFor = (best, onlyClean) => {
+        const seen = new Set([best.sub]);
+        return ranked
+            .filter(p => p !== best && (!onlyClean || p.missed === 0) && !seen.has(p.sub) && seen.add(p.sub))
+            .slice(0, 3)
+            .map(({ lat, lon, main, sub }) => ({ lat, lon, main, sub }));
+    };
+    const finish = (place, approximate, alternatives = []) => {
+        const { lat, lon, main, sub } = place;
+        const result = { lat, lon, main, sub, approximate, alternatives };
+        cacheSet(key, result);
+        return result;
     };
 
-    const clauses = CLAUSES[group] || CLAUSES.general;
-    return `[out:json][timeout:30];\n(\n${clauses.map(c => `  ${c};`).join('\n')}\n);\nout center tags;`;
+    if (ranked.length && ranked[0].missed === 0) return finish(ranked[0], false, alternativesFor(ranked[0], true));
+
+    // 2. Not a clean match → Nominatim (strict, so if it finds it, it's right)
+    try {
+        const nom = await nominatimSearch(query, 1);
+        if (nom.length) return finish(nom[0], false, []);
+    } catch (_) {}
+
+    // A guess is only worth showing if at least half of the typed words fit it
+    const typedCount = textTokens(query).length;
+    const plausible = p => {
+        const m = placeMatch(query, p);
+        return m.score >= Math.max(1, typedCount / 2);
+    };
+
+    // 3. Best fuzzy guess from Photon, flagged so the user can check it
+    if (ranked.length && plausible(ranked[0])) return finish(ranked[0], true, alternativesFor(ranked[0], false));
+
+    const attempts = [
+        // Relaxed: without house numbers / the first comma part (often the misspelled bit)
+        () => {
+            const noNumbers = query.replace(/\b\d+[a-z]?\b/gi, '').replace(/\s+/g, ' ').trim();
+            return noNumbers && noNumbers !== query ? photonSearch(noNumbers, 1) : [];
+        },
+        () => {
+            const parts = query.split(',').map(s => s.trim()).filter(Boolean);
+            return parts.length > 1 ? photonSearch(parts.slice(1).join(', '), 1) : [];
+        }
+    ];
+
+    for (const attempt of attempts) {
+        try {
+            const res = await attempt();
+            if (res && res.length && plausible(res[0])) return finish(res[0], true, []);
+        } catch (_) { /* try the next way */ }
+    }
+    return null;
+}
+
+// ════════════════════════════════════════════════════════════
+//  OVERPASS (coordinates → drop-off points)
+// ════════════════════════════════════════════════════════════
+
+function buildItemOverpassQuery(group, lat, lon, radius) {
+    const filters = GROUP_FILTERS[group] || GROUP_FILTERS.general;
+    const ar = `(around:${radius},${lat.toFixed(5)},${lon.toFixed(5)})`;
+    return `[out:json][timeout:20];\n(\n${filters.map(f => `  nwr${f}${ar};`).join('\n')}\n);\nout center tags qt;`;
+}
+
+// Asks the main server; if it hasn't answered in 3 s, asks a backup too
+// and uses whichever answers first. Failed servers hand over to the next.
+function overpassFetch(query) {
+    return new Promise((resolve, reject) => {
+        let next = 0, failed = 0, done = false;
+        const controllers = [];
+
+        const launch = () => {
+            if (done || next >= OVERPASS_ENDPOINTS.length) return;
+            const url  = OVERPASS_ENDPOINTS[next++];
+            const ctrl = new AbortController();
+            controllers.push(ctrl);
+            const timer = setTimeout(() => ctrl.abort(), 25000);
+
+            fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(query), signal: ctrl.signal })
+                .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+                .then(data => {
+                    clearTimeout(timer);
+                    if (done) return;
+                    done = true;
+                    controllers.forEach(c => { if (c !== ctrl) c.abort(); });
+                    resolve(data);
+                })
+                .catch(err => {
+                    clearTimeout(timer);
+                    if (done) return;
+                    failed++;
+                    if (failed >= OVERPASS_ENDPOINTS.length) { done = true; reject(err); }
+                    else launch();
+                });
+        };
+
+        launch();
+        setTimeout(() => { if (!done && next < 2) launch(); }, 3000);
+    });
+}
+
+// Turns raw OSM elements into clean, de-duplicated places
+function cleanElements(elements, lat, lon) {
+    const out = [];
+    const seen = new Set();
+    for (const el of elements) {
+        const pLat = el.lat ?? el.center?.lat;
+        const pLon = el.lon ?? el.center?.lon;
+        if (pLat == null || pLon == null) continue;
+        const id = `${el.type}-${el.id}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        out.push({ id, lat: pLat, lon: pLon, tags: el.tags || {} });
+    }
+
+    // Same place mapped twice (e.g. as a point AND a building) → keep one
+    const kept = [];
+    for (const p of out) {
+        const twin = kept.find(k =>
+            haversine(k.lat, k.lon, p.lat, p.lon) < 0.03 &&
+            (k.tags.name || '') === (p.tags.name || '') &&
+            getVenueType(k.tags) === getVenueType(p.tags));
+        if (!twin) kept.push(p);
+        else if (Object.keys(p.tags).length > Object.keys(twin.tags).length) twin.tags = p.tags;
+    }
+
+    // Keep only the nearest 60 (keeps the cache small)
+    return kept
+        .map(p => ({ ...p, d: haversine(lat, lon, p.lat, p.lon) }))
+        .sort((a, b) => a.d - b.d)
+        .slice(0, 60)
+        .map(({ d, ...p }) => p);
+}
+
+// ── Quick backup source: Nominatim POI search (answers in < 1 s) ────────────
+// Overpass is the complete source but its public servers are often busy.
+// Nominatim only knows named/searchable places, but it is fast.
+const QUICK_PHRASES = {
+    textile_clothes: ['recycling point', 'charity shop'],
+    textile_shoes:   ['recycling point', 'charity shop'],
+    textile_home:    ['recycling point', 'charity shop'],
+    furniture:       ['charity shop', 'second hand shop'],
+    default:         ['recycling point']
+};
+
+async function quickPlaces(group, lat, lon, radius) {
+    const dLat = radius / 111000;
+    const dLon = radius / (111000 * Math.cos(lat * Math.PI / 180));
+    const viewbox = `${lon - dLon},${lat + dLat},${lon + dLon},${lat - dLat}`;
+    const phrases = QUICK_PHRASES[group] || QUICK_PHRASES.default;
+    const elements = [];
+
+    for (const phrase of phrases) {
+        await nominatimTurn();
+        const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(phrase)}&viewbox=${viewbox}&bounded=1&limit=40&format=jsonv2&extratags=1`;
+        const data = await fetchJSON(url, { headers: { 'Accept-Language': 'en' } }, 6000);
+        for (const r of data || []) {
+            const tags = { ...(r.extratags || {}), [r.category]: r.type };
+            if (r.name) tags.name = r.name;
+            elements.push({ type: r.osm_type, id: r.osm_id, lat: parseFloat(r.lat), lon: parseFloat(r.lon), tags });
+        }
+    }
+
+    // Keep places that fit this item: confirmed tags, recycling centres and shops
+    const fits = el => group === 'general'
+        || isExactMatch(el.tags, group)
+        || el.tags.recycling_type === 'centre'
+        || !!el.tags.shop;
+    return cleanElements(elements.filter(fits), lat, lon)
+        .filter(p => haversine(lat, lon, p.lat, p.lon) * 1000 <= radius * 1.1);
+}
+
+// Gets places for one radius. Overpass first; if it is slow (> 3 s) or fails,
+// quick Nominatim results are returned and onUpgrade(places) is called later
+// if Overpass still delivers the full list.
+function fetchPlaces(group, lat, lon, radius, onUpgrade) {
+    const key = `ov:${group}:${lat.toFixed(3)}:${lon.toFixed(3)}:${radius}`;
+    const cached = cacheGet(key);
+    if (cached) return Promise.resolve(cached);
+    const quickCached = cacheGet('q' + key);
+
+    return new Promise((resolve, reject) => {
+        let settled = false, overpassDone = false, quickStarted = false, quickFailed = false, quickEmpty = false, overpassFailed = false;
+
+        // Quick results from an earlier visit → show instantly, Overpass upgrades later
+        if (quickCached && quickCached.length) {
+            settled = true;
+            quickStarted = true;
+            resolve(quickCached);
+        }
+
+        const startQuick = () => {
+            if (quickStarted || overpassDone) return;
+            quickStarted = true;
+            quickPlaces(group, lat, lon, radius)
+                .then(places => {
+                    if (places.length) cacheSet('q' + key, places);
+                    if (settled) return;
+                    if (places.length || overpassFailed) { settled = true; resolve(places); }
+                    else {
+                        // Quick search found nothing → give Overpass 4 s more, then move on
+                        quickEmpty = true;
+                        setTimeout(() => { if (!settled) { settled = true; resolve([]); } }, 4000);
+                    }
+                })
+                .catch(err => {
+                    quickFailed = true;
+                    if (!settled && overpassFailed) { settled = true; reject(err); }
+                });
+        };
+
+        overpassFetch(buildItemOverpassQuery(group, lat, lon, radius))
+            .then(data => {
+                overpassDone = true;
+                const places = cleanElements(data.elements || [], lat, lon);
+                cacheSet(key, places);
+                if (!settled) { settled = true; resolve(places); }
+                else if (onUpgrade) onUpgrade(places);
+            })
+            .catch(err => {
+                overpassFailed = true;
+                if (settled) return;
+                if (quickFailed) { settled = true; reject(err); }
+                else if (quickEmpty) { settled = true; resolve([]); }
+                else if (!quickStarted) startQuick();
+                // quick still running → it settles the promise when it finishes
+            });
+
+        setTimeout(startQuick, 3000);
+    });
+}
+
+// Widens the search step by step. Falls back to general recycling if needed.
+// onUpgrade(places) fires if fuller Overpass data arrives after quick results.
+async function findPlaces(group, lat, lon, onProgress, onUpgrade) {
+    let places = [];
+    let radius = RADIUS_STEPS[0];
+    let final = null;   // which request's late upgrade is still relevant
+
+    const upgradeFor = token => list => { if (final === token && onUpgrade) onUpgrade(list); };
+
+    for (let i = 0; i < RADIUS_STEPS.length; i++) {
+        radius = RADIUS_STEPS[i];
+        if (i > 0 && onProgress) onProgress(radius);
+        const token = {};
+        final = token;
+        places = await fetchPlaces(group, lat, lon, radius, upgradeFor(token));
+        if (places.length >= 5) break;
+        // Nothing at all close by → skip straight to the widest search
+        if (places.length === 0 && i === 0) i = RADIUS_STEPS.length - 2;
+    }
+
+    let fallback = false;
+    if (places.length === 0 && group !== 'general') {
+        if (onProgress) onProgress(radius, true);
+        const token = {};
+        final = token;
+        places = await fetchPlaces('general', lat, lon, RADIUS_STEPS[RADIUS_STEPS.length - 1], upgradeFor(token));
+        fallback = places.length > 0;
+    }
+    return { places, radius, fallback };
 }
 
 // ── Determine venue type from OSM tags ───────────────────────────────────────
@@ -244,105 +677,6 @@ function getVenueType(tags) {
     return 'recycling';
 }
 
-// ── Get current item from URL or localStorage ────────────────────────────────
-function getCurrentItem() {
-    try {
-        const params = new URLSearchParams(window.location.search);
-        return (params.get('item') || localStorage.getItem('currentItem') || '').toLowerCase();
-    } catch (_) { return ''; }
-}
-
-// ── Default map shown behind the blur overlay ────────────────────────────────
-function initDefaultMap() {
-    const mapDiv = document.getElementById('map');
-    if (!mapDiv || mapInstance) return;
-    mapInstance = L.map('map', { zoomControl: false, attributionControl: false })
-        .setView([56.9460, 24.1059], 13);
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(mapInstance);
-}
-
-// ── Reveal map (slide overlay down) ─────────────────────────────────────────
-function revealMap() {
-    const overlay = document.getElementById('mapOverlay');
-    if (overlay) overlay.classList.add('revealed');
-    setTimeout(() => { if (mapInstance) mapInstance.invalidateSize(); }, 580);
-}
-
-// ── Haversine straight-line distance (km) ────────────────────────────────────
-function haversine(lat1, lon1, lat2, lon2) {
-    const R = 6371;
-    const dLat = (lat2 - lat1) * Math.PI / 180;
-    const dLon = (lon2 - lon1) * Math.PI / 180;
-    const a = Math.sin(dLat / 2) ** 2 +
-        Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
-        Math.sin(dLon / 2) ** 2;
-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
-// ── Format metres nicely ─────────────────────────────────────────────────────
-function fmtDist(metres) {
-    if (metres < 1000) return `${Math.round(metres)} m`;
-    return `${(metres / 1000).toFixed(1)} km`;
-}
-
-// ── Format opening hours ─────────────────────────────────────────────────────
-function fmtHours(raw) {
-    if (!raw) return null;
-    return raw
-        .replace(/Mo/g, 'Mon').replace(/Tu/g, 'Tue').replace(/We/g, 'Wed')
-        .replace(/Th/g, 'Thu').replace(/Fr/g, 'Fri').replace(/Sa/g, 'Sat')
-        .replace(/Su/g, 'Sun').replace(/PH/g, 'Public holidays').replace(/off/g, 'closed');
-}
-
-// ── Build popup HTML ─────────────────────────────────────────────────────────
-function buildPopup(index, name, walkDist, tags, venueType) {
-    const vt = VENUE_TYPES[venueType] || VENUE_TYPES.recycling;
-
-    const accepts = Object.keys(tags || {})
-        .filter(k => k.startsWith('recycling:') && tags[k] === 'yes')
-        .map(k => k.replace('recycling:', '').replace(/_/g, ' '))
-        .join(', ');
-
-    const hours   = fmtHours(tags?.opening_hours);
-    const phone   = tags?.phone || tags?.['contact:phone'];
-    const website = tags?.website || tags?.['contact:website'];
-    const addr    = [tags?.['addr:street'], tags?.['addr:housenumber']].filter(Boolean).join(' ');
-    const operator = tags?.operator;
-
-    let html = `<b style="font-size:13px">${index}. ${name}</b>`;
-    html += `<br><span style="background:${vt.color};color:#fff;padding:1px 7px;border-radius:8px;font-size:11px">${vt.icon} ${vt.label}</span>`;
-
-    if (addr)     html += `<br><span style="color:#555">📍 ${addr}</span>`;
-    if (operator) html += `<br><span style="color:#555">🏢 ${operator}</span>`;
-
-    html += `<br><span style="color:#2a7a2a;font-weight:600">🚶 ${fmtDist(walkDist)} walking</span>`;
-
-    if (hours) html += `<br><span style="color:#7a5a00">🕐 ${hours}</span>`;
-    else       html += `<br><span style="color:#aaa;font-size:11px">Hours: not listed</span>`;
-
-    if (accepts) html += `<br><small style="color:#444">♻ Accepts: ${accepts}</small>`;
-    if (phone)   html += `<br><small>📞 ${phone}</small>`;
-    if (website) html += `<br><small>🌐 <a href="${website}" target="_blank" rel="noopener">website</a></small>`;
-
-    return html;
-}
-
-// ── Fetch real walking distances via OSRM ────────────────────────────────────
-async function getWalkingDistances(userLat, userLon, points) {
-    const coords = [[userLon, userLat], ...points.map(p => [p.lon, p.lat])]
-        .map(c => `${c[0]},${c[1]}`).join(';');
-    try {
-        const url = `https://router.project-osrm.org/table/v1/foot/${coords}?sources=0&annotations=distance`;
-        const res  = await fetch(url);
-        const data = await res.json();
-        if (data.code === 'Ok' && data.distances?.[0]) {
-            return data.distances[0].slice(1);
-        }
-    } catch (_) {}
-    return points.map(p => haversine(userLat, userLon, p.lat, p.lon) * 1350);
-}
-
-
 // ── Friendly name from OSM tags ──────────────────────────────────────────────
 function nameFromTags(tags) {
     return tags.name
@@ -364,166 +698,530 @@ function nameFromTags(tags) {
         || 'Drop-off Point';
 }
 
-// ── Main search function ─────────────────────────────────────────────────────
-async function findCenters() {
-    const addressInput = document.getElementById('addressInput');
-    const address = addressInput ? addressInput.value.trim() : '';
+// ════════════════════════════════════════════════════════════
+//  DISTANCES
+// ════════════════════════════════════════════════════════════
 
-    if (!address) {
-        if (addressInput) {
-            addressInput.style.borderColor = 'rgba(255,80,80,0.8)';
-            addressInput.placeholder = 'Please enter your address first';
-            setTimeout(() => {
-                addressInput.style.borderColor = '';
-                addressInput.placeholder = 'Enter your address...';
-            }, 2000);
+function haversine(lat1, lon1, lat2, lon2) {
+    const R = 6371;
+    const dLat = (lat2 - lat1) * Math.PI / 180;
+    const dLon = (lon2 - lon1) * Math.PI / 180;
+    const a = Math.sin(dLat / 2) ** 2 +
+        Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+        Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+// Real walking distances (metres) from the FOSSGIS foot router, or null
+async function getWalkingDistances(userLat, userLon, points) {
+    if (!points.length) return null;
+    const coords = [[userLon, userLat], ...points.map(p => [p.lon, p.lat])]
+        .map(c => `${c[0].toFixed(6)},${c[1].toFixed(6)}`).join(';');
+    try {
+        const data = await fetchJSON(
+            `https://routing.openstreetmap.de/routed-foot/table/v1/driving/${coords}?sources=0&annotations=distance`,
+            {}, 10000);
+        if (data.code === 'Ok' && data.distances?.[0]) {
+            const d = data.distances[0].slice(1);
+            if (d.every(v => v != null)) return d;
+        }
+    } catch (_) {}
+    return null;
+}
+
+function fmtDist(metres) {
+    if (metres < 1000) return `${Math.round(metres / 10) * 10} m`;
+    return `${(metres / 1000).toFixed(metres < 10000 ? 1 : 0)} km`;
+}
+
+function fmtHours(raw) {
+    if (!raw) return null;
+    return raw
+        .replace(/Mo/g, 'Mon').replace(/Tu/g, 'Tue').replace(/We/g, 'Wed')
+        .replace(/Th/g, 'Thu').replace(/Fr/g, 'Fri').replace(/Sa/g, 'Sat')
+        .replace(/Su/g, 'Sun').replace(/PH/g, 'Public holidays').replace(/off/g, 'closed');
+}
+
+// ════════════════════════════════════════════════════════════
+//  MAP UI
+// ════════════════════════════════════════════════════════════
+
+function initDefaultMap() {
+    const mapDiv = document.getElementById('map');
+    if (!mapDiv || mapInstance) return;
+    mapInstance = L.map('map', { zoomControl: false, attributionControl: false })
+        .setView(DEFAULT_CENTER, 13);
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(mapInstance);
+    resultsLayer = L.layerGroup().addTo(mapInstance);
+}
+
+let mapControlsAdded = false;
+function revealMap() {
+    const overlay = document.getElementById('mapOverlay');
+    const wrapper = document.getElementById('mapWrapper');
+    if (overlay) overlay.classList.add('revealed');
+    if (wrapper) wrapper.classList.add('map-revealed');
+    if (mapInstance && !mapControlsAdded) {
+        L.control.zoom({ position: 'topright' }).addTo(mapInstance);
+        L.control.attribution({ prefix: false })
+            .addAttribution('© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>')
+            .addTo(mapInstance);
+        mapControlsAdded = true;
+    }
+    setTimeout(() => { if (mapInstance) mapInstance.invalidateSize(); }, 580);
+}
+
+function showAddressOverlay() {
+    const overlay = document.getElementById('mapOverlay');
+    const wrapper = document.getElementById('mapWrapper');
+    if (overlay) overlay.classList.remove('revealed');
+    if (wrapper) wrapper.classList.remove('map-revealed');
+    const input = document.getElementById('addressInput');
+    if (input) setTimeout(() => { input.focus(); input.select(); }, 300);
+}
+
+// Message bar at the top of the map: kind = loading | info | warn | error
+function setMapStatus(html, kind = 'info', actions = []) {
+    const wrapper = document.getElementById('mapWrapper');
+    if (!wrapper) return;
+    let bar = document.getElementById('mapStatus');
+    if (!bar) {
+        bar = document.createElement('div');
+        bar.id = 'mapStatus';
+        bar.className = 'map-status';
+        bar.setAttribute('role', 'status');
+        bar.setAttribute('aria-live', 'polite');
+        wrapper.appendChild(bar);
+    }
+    if (!html) { bar.classList.remove('show'); return; }
+
+    bar.className = `map-status show map-status-${kind}`;
+    const spinner = kind === 'loading' ? '<span class="map-spinner"></span>' : '';
+    bar.innerHTML = `${spinner}<div class="map-status-text">${html}</div>
+        ${actions.length ? `<div class="map-status-actions">${actions.map((a, i) =>
+            a.href ? `<a href="${a.href}" target="_blank" rel="noopener" class="map-status-btn">${a.label}</a>`
+                   : `<button type="button" class="map-status-btn" data-i="${i}">${a.label}</button>`).join('')}</div>` : ''}
+        ${kind !== 'loading' ? '<button type="button" class="map-status-close" aria-label="Close">×</button>' : ''}`;
+    bar.querySelectorAll('button[data-i]').forEach(b => b.addEventListener('click', () => actions[+b.dataset.i].onClick()));
+    const closeBtn = bar.querySelector('.map-status-close');
+    if (closeBtn) closeBtn.addEventListener('click', () => bar.classList.remove('show'));
+}
+
+function setBusy(busy) {
+    const btn = document.querySelector('.map-find-btn');
+    if (btn) btn.disabled = busy;
+    const loc = document.querySelector('.map-locate-btn');
+    if (loc) loc.disabled = busy;
+}
+
+function buildPopup(index, place, group, venueType, userLat, userLon) {
+    const vt   = VENUE_TYPES[venueType] || VENUE_TYPES.recycling;
+    const tags = place.tags;
+
+    const accepts = Object.keys(tags)
+        .filter(k => k.startsWith('recycling:') && tags[k] === 'yes')
+        .map(k => k.replace('recycling:', '').replace(/_/g, ' '))
+        .join(', ');
+
+    const hours    = fmtHours(tags.opening_hours);
+    const phone    = tags.phone || tags['contact:phone'];
+    const website  = tags.website || tags['contact:website'];
+    const addr     = [tags['addr:street'], tags['addr:housenumber']].filter(Boolean).join(' ');
+    const directions = `https://www.openstreetmap.org/directions?engine=fossgis_osrm_foot&route=${userLat}%2C${userLon}%3B${place.lat}%2C${place.lon}`;
+
+    let html = `<b style="font-size:13px">${index}. ${esc(nameFromTags(tags))}</b>`;
+    html += `<br><span style="background:${vt.color};color:#fff;padding:1px 7px;border-radius:8px;font-size:11px">${vt.icon} ${vt.label}</span>`;
+    if (place.exact) html += ` <span style="color:#2a7a2a;font-size:11px;font-weight:700">✓ takes ${GROUP_LABELS[group] || 'this item'}</span>`;
+
+    if (addr)          html += `<br><span style="color:#555">📍 ${esc(addr)}</span>`;
+    if (tags.operator) html += `<br><span style="color:#555">🏢 ${esc(tags.operator)}</span>`;
+
+    html += place.walkExact
+        ? `<br><span style="color:#2a7a2a;font-weight:600">🚶 ${fmtDist(place.dist)} walking</span>`
+        : `<br><span style="color:#2a7a2a;font-weight:600">📏 about ${fmtDist(place.dist)} away</span>`;
+
+    html += hours
+        ? `<br><span style="color:#7a5a00">🕐 ${esc(hours)}</span>`
+        : `<br><span style="color:#aaa;font-size:11px">Hours: not listed</span>`;
+
+    if (accepts) html += `<br><small style="color:#444">♻ Accepts: ${esc(accepts)}</small>`;
+    if (phone)   html += `<br><small>📞 ${esc(phone)}</small>`;
+    if (website && /^https?:\/\//i.test(website)) html += `<br><small>🌐 <a href="${esc(website)}" target="_blank" rel="noopener">website</a></small>`;
+    html += `<br><small><a href="${directions}" target="_blank" rel="noopener">➜ Directions</a></small>`;
+    return html;
+}
+
+function renderMarkers(user, places, group) {
+    if (!mapInstance) return;
+    resultsLayer.clearLayers();
+
+    const userIcon = L.divIcon({
+        html: `<div style="width:14px;height:14px;background:#3a9ec4;border:3px solid white;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,0.35)"></div>`,
+        iconSize: [14, 14], iconAnchor: [7, 7], className: ''
+    });
+    L.marker([user.lat, user.lon], { icon: userIcon, zIndexOffset: 1000 })
+        .addTo(resultsLayer)
+        .bindPopup(`<b>📍 ${esc(user.main)}</b>${user.sub ? `<br><small>${esc(user.sub)}</small>` : ''}`);
+
+    places.forEach((p, i) => {
+        const venueType = getVenueType(p.tags);
+        const vt = VENUE_TYPES[venueType] || VENUE_TYPES.recycling;
+        const icon = L.divIcon({
+            html: `<div style="width:30px;height:30px;background:${vt.color};border:3px solid white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px;box-shadow:0 3px 10px rgba(0,0,0,0.25)">${vt.icon}</div>`,
+            iconSize: [30, 30], iconAnchor: [15, 15], className: ''
+        });
+        L.marker([p.lat, p.lon], { icon, title: nameFromTags(p.tags) })
+            .addTo(resultsLayer)
+            .bindPopup(buildPopup(i + 1, p, group, venueType, user.lat, user.lon), { maxWidth: 290 });
+    });
+
+    if (places.length) {
+        const pts = [[user.lat, user.lon], ...places.map(p => [p.lat, p.lon])];
+        mapInstance.fitBounds(pts, { padding: [45, 45], maxZoom: 16 });
+    } else {
+        mapInstance.setView([user.lat, user.lon], 13);
+    }
+}
+
+// Confirmed places rank a little higher than generic ones (charity shops, centres)
+function rankPlaces(places, group) {
+    return places
+        .map(p => ({ ...p, exact: isExactMatch(p.tags, group) }))
+        .sort((a, b) => a.dist * (a.exact ? 1 : 1.25) - b.dist * (b.exact ? 1 : 1.25));
+}
+
+// ════════════════════════════════════════════════════════════
+//  MAIN SEARCH
+// ════════════════════════════════════════════════════════════
+
+// place (optional): { lat, lon, main, sub } from autofill or geolocation
+async function findCenters(place) {
+    const input = document.getElementById('addressInput');
+    const typed = input ? input.value.trim() : '';
+    if (place && place.lat == null) place = null;   // called from onclick with an Event
+    if (!place && pickedPlace && input && input.value === pickedPlace.full) place = pickedPlace;
+
+    if (!place && !typed) {
+        if (input) {
+            input.classList.add('input-error');
+            input.placeholder = 'Please enter your address first';
+            setTimeout(() => { input.classList.remove('input-error'); input.placeholder = 'Enter your address...'; }, 2000);
         }
         return;
     }
 
-    const btn = document.querySelector('.map-find-btn');
-    if (btn) { btn.textContent = '…'; btn.disabled = true; }
+    const searchId = ++searchCounter;
+    const stale = () => searchId !== searchCounter;
+    let found = null;       // latest findPlaces() result
+    let showToken = 0;      // newest showPlaces() call wins
+    closeAddressSuggestions();
+    setBusy(true);
 
     try {
-        // 1. Geocode address with Nominatim
-        const geoRes = await fetch(
-            `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(address)}&format=json&limit=1&addressdetails=1`,
-            { headers: { 'Accept-Language': 'en' } }
-        );
-        const geoData = await geoRes.json();
+        // 1. Where is the user?
+        if (!place) {
+            setMapStatus(`Looking up <b>${esc(typed)}</b>…`, 'loading');
+            place = await geocode(typed);
+            if (stale()) return;
+            if (!place) {
+                setMapStatus(
+                    `We couldn't find <b>${esc(typed)}</b>. Check the spelling, or add the city, e.g. <i>Brīvības iela 10, Riga</i>.`,
+                    'error',
+                    [{ label: '📍 Use my location', onClick: useMyLocation }]);
+                if (input) input.focus();
+                return;
+            }
+        }
+        saveRecentPlace(place, typed);
 
-        if (!geoData.length) {
-            alert('Address not found. Please try a more specific address.');
+        // 2. Show the map right away
+        const itemName = getCurrentItem();
+        const group = getSearchGroup(itemName);
+        const what = itemName ? itemName : 'recycling';
+        const heading = document.getElementById('mapHeading');
+        if (heading) {
+            heading.textContent = itemName
+                ? `Top 5 places for: ${itemName.charAt(0).toUpperCase() + itemName.slice(1)}`
+                : 'Top 5 closest recycling points';
+        }
+        revealMap();
+        renderMarkers(place, [], group);
+        mapInstance.setView([place.lat, place.lon], 15);
+        setMapStatus(`Finding places for <b>${esc(what)}</b> near ${esc(place.main)}…`, 'loading');
+
+        // 3. Find drop-off points
+        const { places, radius, fallback } = found = await findPlaces(group, place.lat, place.lon,
+            (r, isFallback) => {
+                if (stale()) return;
+                setMapStatus(isFallback
+                    ? `Nothing for <b>${esc(what)}</b> nearby. Looking for any recycling point…`
+                    : `Nothing close by yet. Searching within ${fmtDist(r)}…`, 'loading');
+            },
+            // Fuller data arrived late from Overpass → redraw with it
+            fullList => {
+                if (stale() || !found || fullList.length < found.places.length) return;
+                showPlaces(fullList, found.radius, found.fallback, true);
+            });
+        if (stale()) return;
+        await showPlaces(places, radius, fallback, false);
+
+    } catch (err) {
+        if (stale()) return;
+        console.error('Map error:', err);
+        setMapStatus("Couldn't reach the map service. Check your connection and try again.", 'error',
+            [{ label: 'Try again', onClick: () => findCenters(place || undefined) }]);
+    } finally {
+        if (!stale()) setBusy(false);
+    }
+
+    // Steps 4–5: draw the results (also used again when fuller data arrives)
+    async function showPlaces(places, radius, fallback, isUpgrade) {
+        const myToken = ++showToken;
+        const itemName = getCurrentItem();
+        const group = getSearchGroup(itemName);
+        const what = itemName ? itemName : 'recycling';
+
+        if (!places.length) {
+            renderMarkers(place, [], group);
+            setMapStatus(
+                `No drop-off points found within ${fmtDist(RADIUS_STEPS[RADIUS_STEPS.length - 1])} of <b>${esc(place.main)}</b>.
+                 Your municipality's waste service can tell you where to bring it. Many shops also take back batteries, bulbs and electronics.`,
+                'warn',
+                [
+                    { label: 'Search online', href: `https://www.google.com/maps/search/recycling+centre/@${place.lat},${place.lon},11z` },
+                    { label: 'Change address', onClick: showAddressOverlay }
+                ]);
             return;
         }
 
-        const userLat = parseFloat(geoData[0].lat);
-        const userLon = parseFloat(geoData[0].lon);
+        // 4. Show the nearest straight away (estimated distances)…
+        const withStraight = places.map(p => ({ ...p, dist: haversine(place.lat, place.lon, p.lat, p.lon) * 1000 * 1.3, walkExact: false }));
+        const candidates = rankPlaces(withStraight, fallback ? 'general' : group).slice(0, 12);
+        const shownGroup = fallback ? 'general' : group;
+        renderMarkers(place, candidates.slice(0, 5), shownGroup);
 
-        // 2. Build item-aware query — expand radius until we have ≥5 unique results
-        const itemName = getCurrentItem();
-
-        // Update heading
-        const heading = document.getElementById('mapHeading');
-        if (heading) {
-            const display = itemName
-                ? `Top 5 places for: ${itemName.charAt(0).toUpperCase() + itemName.slice(1)}`
-                : 'Top 5 closest recycling points';
-            heading.textContent = display;
+        const notes = [];
+        const where = `<b>${esc(place.main)}</b>${place.sub ? ', ' + esc(place.sub.split(',').slice(-2, -1)[0]?.trim() || place.sub) : ''}`;
+        const alts = place.alternatives || [];
+        if (place.approximate) {
+            notes.push(`Not sure about that address. Showing results near ${where}.${alts.length ? ' Did you mean:' : ''}`);
+        } else if (alts.length) {
+            notes.push(`Showing ${where}. There's a similar address in other places too:`);
         }
+        if (fallback)          notes.push(`No places for <b>${esc(what)}</b> nearby. Showing general recycling points instead. Ask there whether they take it.`);
+        if (!fallback && places.length < 5) notes.push(`Only ${places.length} place${places.length === 1 ? '' : 's'} found within ${fmtDist(radius)}.`);
+        const nearest = candidates[0].dist;
+        if (nearest > 10000) notes.push(`The nearest one is about ${fmtDist(nearest)} away.`);
 
-        const RADII = [3000, 5000, 10000, 20000, 50000];
-        let unique = [];
-        let usedRadius = RADII[0];
+        const altActions = alts.map(alt => ({
+            label: `${esc(alt.main)}${alt.sub ? ', ' + esc(alt.sub.split(',').slice(-2, -1)[0]?.trim() || alt.sub) : ''}`,
+            onClick: () => {
+                const input = document.getElementById('addressInput');
+                if (input) input.value = alt.sub ? `${alt.main}, ${alt.sub}` : alt.main;
+                findCenters({ ...alt, approximate: false, alternatives: [] });
+            }
+        }));
+        const showSummary = () => {
+            if (notes.length) {
+                setMapStatus(notes.join('<br>'), place.approximate || fallback ? 'warn' : 'info',
+                    [...altActions, { label: 'Change address', onClick: showAddressOverlay }]);
+            } else {
+                setMapStatus(`Near <b>${esc(place.main)}</b>. Tap a marker for details.`, 'info');
+                setTimeout(() => { if (!stale()) setMapStatus(''); }, 4000);
+            }
+        };
+        if (!isUpgrade || notes.length) showSummary();
 
-        for (const radius of RADII) {
-            usedRadius = radius;
-            const q = buildItemOverpassQuery(itemName, userLat, userLon, radius);
-            const res = await fetch('https://overpass-api.de/api/interpreter', {
-                method: 'POST',
-                body: 'data=' + encodeURIComponent(q)
-            });
-            const data = await res.json();
-
-            const elements = (data.elements || []).map(el => {
-                if (el.type === 'way' || el.type === 'relation') {
-                    return { ...el, lat: el.center?.lat, lon: el.center?.lon };
-                }
-                return el;
-            }).filter(el => el.lat != null && el.lon != null);
-
-            const seen = new Set();
-            unique = elements.filter(el => {
-                const key = `${el.type}-${el.id}`;
-                if (seen.has(key)) return false;
-                seen.add(key);
-                return true;
-            });
-
-            if (unique.length >= 5) break;
-        }
-
-        // Sort by straight-line distance, keep top 12 candidates for OSRM
-        const sorted = unique
-            .map(el => ({ ...el, _straight: haversine(userLat, userLon, el.lat, el.lon) }))
-            .sort((a, b) => a._straight - b._straight)
-            .slice(0, 12);
-
-        // Get real walking distances via OSRM
-        const walkMetres = await getWalkingDistances(userLat, userLon, sorted);
-
-        // Re-sort by walking distance, take exactly 5
-        const nodes = sorted
-            .map((n, i) => ({ ...n, walkDist: walkMetres[i] ?? n._straight * 1350 }))
-            .sort((a, b) => a.walkDist - b.walkDist)
-            .slice(0, 5);
-
-        // 9. Rebuild map
-        if (mapInstance) { mapInstance.remove(); mapInstance = null; }
-        mapInstance = L.map('map').setView([userLat, userLon], 15);
-
-        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-            maxZoom: 19
-        }).addTo(mapInstance);
-
-        // User location marker
-        const userIcon = L.divIcon({
-            html: `<div style="width:14px;height:14px;background:#3a9ec4;border:3px solid white;border-radius:50%;box-shadow:0 2px 8px rgba(0,0,0,0.35)"></div>`,
-            iconSize: [14, 14], iconAnchor: [7, 7], className: ''
-        });
-        L.marker([userLat, userLon], { icon: userIcon })
-            .addTo(mapInstance)
-            .bindPopup('<b>📍 Your location</b>')
-            .openPopup();
-
-        if (nodes.length === 0) {
-            L.popup()
-                .setLatLng([userLat, userLon])
-                .setContent(`<b>No specific drop-off points found within 5 km.</b><br>Try a different address or check with your local municipality website.`)
-                .openOn(mapInstance);
-        } else {
-            nodes.forEach((n, i) => {
-                const tags       = n.tags || {};
-                const venueType  = getVenueType(tags);
-                const vt         = VENUE_TYPES[venueType] || VENUE_TYPES.recycling;
-                const name       = nameFromTags(tags);
-
-                const markerIcon = L.divIcon({
-                    html: `<div style="width:30px;height:30px;background:${vt.color};border:3px solid white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:14px;box-shadow:0 3px 10px rgba(0,0,0,0.25)">${vt.icon}</div>`,
-                    iconSize: [30, 30], iconAnchor: [15, 15], className: ''
-                });
-
-                L.marker([n.lat, n.lon], { icon: markerIcon })
-                    .addTo(mapInstance)
-                    .bindPopup(buildPopup(i + 1, name, n.walkDist, tags, venueType), { maxWidth: 290 });
-            });
-
-            const allPts = [[userLat, userLon], ...nodes.map(n => [n.lat, n.lon])];
-            mapInstance.fitBounds(allPts, { padding: [40, 40] });
-        }
-
-        revealMap();
-
-    } catch (err) {
-        console.error('Map error:', err);
-        alert('Could not load drop-off points. Please check your connection and try again.');
-    } finally {
-        if (btn) { btn.textContent = '🔍'; btn.disabled = false; }
+        // 5. …then refine with real walking distances
+        const walk = await getWalkingDistances(place.lat, place.lon, candidates);
+        if (stale() || myToken !== showToken || !walk) return;
+        const refined = rankPlaces(candidates.map((p, i) => ({ ...p, dist: walk[i], walkExact: true })), shownGroup);
+        renderMarkers(place, refined.slice(0, 5), shownGroup);
     }
 }
 
+// ── "Use my location" ────────────────────────────────────────────────────────
+function useMyLocation() {
+    if (!navigator.geolocation) {
+        setMapStatus('Your browser cannot share your location. Please type your address.', 'error');
+        return;
+    }
+    setMapStatus('Getting your location…', 'loading');
+    navigator.geolocation.getCurrentPosition(
+        pos => {
+            const place = { lat: pos.coords.latitude, lon: pos.coords.longitude, main: 'Your location', sub: '' };
+            const input = document.getElementById('addressInput');
+            if (input) input.value = '';
+            findCenters(place);
+        },
+        err => {
+            setMapStatus(err.code === 1
+                ? 'Location access was blocked. Allow it in your browser, or type your address.'
+                : "Couldn't get your location. Please type your address.", 'error');
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
+    );
+}
+
+// ── Recent addresses (shown when the empty field is focused) ────────────────
+function getRecentPlaces() {
+    try { return JSON.parse(localStorage.getItem(CACHE_PREFIX + 'recent') || '[]'); }
+    catch (_) { return []; }
+}
+
+function saveRecentPlace(place, typed) {
+    if (place.main === 'Your location') return;
+    const entry = { lat: place.lat, lon: place.lon, main: place.main, sub: place.sub || '', typed: typed || '' };
+    const list = getRecentPlaces().filter(p => !(Math.abs(p.lat - entry.lat) < 1e-4 && Math.abs(p.lon - entry.lon) < 1e-4));
+    list.unshift(entry);
+    try { localStorage.setItem(CACHE_PREFIX + 'recent', JSON.stringify(list.slice(0, 4))); } catch (_) {}
+}
+
+// ════════════════════════════════════════════════════════════
+//  ADDRESS AUTOFILL
+// ════════════════════════════════════════════════════════════
+
+let closeAddressSuggestions = () => {};
+
+function setupAddressAutofill(input) {
+    const overlay = document.getElementById('mapOverlay');
+    if (!overlay) return;
+
+    input.setAttribute('role', 'combobox');
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-expanded', 'false');
+    input.setAttribute('aria-controls', 'addressSuggestions');
+
+    const list = document.createElement('ul');
+    list.id = 'addressSuggestions';
+    list.className = 'ac-list address-ac-list';
+    list.setAttribute('role', 'listbox');
+    overlay.appendChild(list);
+
+    let items = [], active = -1, timer = null, ctrl = null;
+
+    const close = () => {
+        list.classList.remove('open');
+        list.innerHTML = '';
+        items = []; active = -1;
+        input.setAttribute('aria-expanded', 'false');
+    };
+    closeAddressSuggestions = close;
+
+    const choose = item => {
+        const full = item.sub ? `${item.main}, ${item.sub}` : item.main;
+        input.value = full;
+        pickedPlace = { lat: item.lat, lon: item.lon, main: item.main, sub: item.sub, full };
+        close();
+        findCenters(pickedPlace);
+    };
+
+    const setActive = i => {
+        const rows = list.querySelectorAll('.ac-item');
+        rows.forEach(r => r.classList.remove('active'));
+        active = i;
+        if (rows[i]) { rows[i].classList.add('active'); rows[i].scrollIntoView({ block: 'nearest' }); }
+    };
+
+    const render = (results, title) => {
+        items = results;
+        if (!items.length) { close(); return; }
+        list.innerHTML = (title ? `<li class="ac-title">${title}</li>` : '') + items.map((it, i) => `
+            <li class="ac-item" role="option" data-i="${i}">
+                <span class="ac-icon">${title ? '🕘' : '📍'}</span>
+                <span class="ac-text"><span class="ac-main">${esc(it.main)}</span>
+                ${it.sub ? `<span class="ac-sub">${esc(it.sub)}</span>` : ''}</span>
+            </li>`).join('');
+        list.querySelectorAll('.ac-item').forEach(li => {
+            li.addEventListener('mousedown', e => { e.preventDefault(); choose(items[+li.dataset.i]); });
+            li.addEventListener('mousemove', () => setActive(+li.dataset.i));
+        });
+        list.classList.add('open');
+        input.setAttribute('aria-expanded', 'true');
+        active = -1;
+    };
+
+    const showRecent = () => {
+        const recent = getRecentPlaces();
+        if (recent.length) render(recent, 'Recent');
+    };
+
+    input.addEventListener('input', () => {
+        pickedPlace = null;
+        clearTimeout(timer);
+        const q = input.value.trim();
+        if (q.length < 3) { if (!q) showRecent(); else close(); return; }
+        timer = setTimeout(async () => {
+            if (ctrl) ctrl.abort();
+            ctrl = new AbortController();
+            try {
+                const res = await photonSearch(q, 5, ctrl.signal);
+                if (input.value.trim() === q && document.activeElement === input) render(res);
+            } catch (e) {
+                if (e.name !== 'AbortError') close();
+            }
+        }, 250);
+    });
+
+    input.addEventListener('focus', () => { if (!input.value.trim()) showRecent(); });
+    input.addEventListener('blur', () => setTimeout(close, 150));
+
+    input.addEventListener('keydown', e => {
+        const open = list.classList.contains('open') && items.length;
+        if (e.key === 'ArrowDown' && open) {
+            e.preventDefault(); setActive((active + 1) % items.length);
+        } else if (e.key === 'ArrowUp' && open) {
+            e.preventDefault(); setActive(active <= 0 ? items.length - 1 : active - 1);
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            if (open && active >= 0) choose(items[active]);
+            else findCenters();
+        } else if (e.key === 'Escape') {
+            close();
+        }
+    });
+}
+
+// ── Prefetch: if the user searched before, warm the cache for that place ────
+function prefetchLastPlace() {
+    const last = getRecentPlaces()[0];
+    if (!last) return;
+    const group = getSearchGroup(getCurrentItem());
+    const run = () => fetchPlaces(group, last.lat, last.lon, RADIUS_STEPS[0]).catch(() => {});
+    if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 3000 });
+    else setTimeout(run, 1500);
+}
 
 // ── Init on load ─────────────────────────────────────────────────────────────
 (function () {
     function boot() {
         initDefaultMap();
         const input = document.getElementById('addressInput');
-        if (input) {
-            input.addEventListener('keydown', e => {
-                if (e.key === 'Enter') { e.preventDefault(); findCenters(); }
-            });
-        }
+        const overlay = document.getElementById('mapOverlay');
+        const wrapper = document.getElementById('mapWrapper');
+        if (!input || !overlay || !wrapper) return;
+
+        setupAddressAutofill(input);
+
+        // "Use my location" button next to the search button
+        const locBtn = document.createElement('button');
+        locBtn.type = 'button';
+        locBtn.className = 'map-locate-btn';
+        locBtn.title = 'Use my location';
+        locBtn.setAttribute('aria-label', 'Use my location');
+        locBtn.textContent = '📍';
+        locBtn.addEventListener('click', useMyLocation);
+        overlay.appendChild(locBtn);
+
+        // "Change address" button (visible once the map is revealed)
+        const changeBtn = document.createElement('button');
+        changeBtn.type = 'button';
+        changeBtn.className = 'map-change-btn';
+        changeBtn.textContent = '✎ Change address';
+        changeBtn.addEventListener('click', showAddressOverlay);
+        wrapper.appendChild(changeBtn);
+
+        prefetchLastPlace();
     }
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', boot);
