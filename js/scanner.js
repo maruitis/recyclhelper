@@ -946,18 +946,12 @@ async function selectMode(mode) {
 
     if (!activeStream) {
         try {
-            activeStream = await navigator.mediaDevices.getUserMedia({
-                video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            });
+            activeStream = await openCamera();
             const video = document.getElementById('scannerVideo');
-            if (!video) return;
-            video.srcObject = activeStream;
-            await new Promise(r => {
-                video.addEventListener('loadeddata', r, { once: true });
-                setTimeout(r, 3000);
-            });
-        } catch(_) {
-            setStatus('Camera access denied — please allow camera and try again.', 'error');
+            if (!video) { activeStream.getTracks().forEach(t => t.stop()); activeStream = null; return; }
+            await attachStream(video, activeStream);
+        } catch (err) {
+            setStatus(cameraErrorMessage(err) + (currentMode === 'ai' ? ' You can still upload a photo.' : ''), 'error');
             return;
         }
     }
@@ -968,7 +962,7 @@ async function selectMode(mode) {
     if (mode === 'barcode') {
         setStatus('Point camera at a barcode…', 'info');
         startTimeoutBar(7000);
-        if (!('BarcodeDetector' in window)) ensureZXing().catch(() => {});
+        canUseNativeDetector().then(ok => { if (!ok) ensureZXing().catch(() => {}); });
         loopTimer = setTimeout(barcodeLoop, 300);
     } else {
         setStatus('Point camera at your item…', 'info');
@@ -1047,8 +1041,71 @@ async function barcodeLoop() {
     }
 }
 
-async function readBarcodeFromVideo(video) {
+// The browser's own BarcodeDetector exists on Android / ChromeOS / some Macs.
+// Windows, iPhone and Firefox don't have it (or have it with no formats),
+// so those use the ZXing library instead.
+let nativeDetectorOk = null;   // null = not checked yet
+async function canUseNativeDetector() {
+    if (nativeDetectorOk !== null) return nativeDetectorOk;
+    nativeDetectorOk = false;
     if ('BarcodeDetector' in window) {
+        try {
+            const formats = await BarcodeDetector.getSupportedFormats();
+            nativeDetectorOk = Array.isArray(formats) && formats.length > 0;
+        } catch(_) {}
+    }
+    return nativeDetectorOk;
+}
+
+let zxingReader = null;
+let zxingCanvas = null;
+function getZXingReader() {
+    if (zxingReader || !window.ZXing) return zxingReader;
+    const hints = new Map();
+    hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+        ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8,
+        ZXing.BarcodeFormat.UPC_A,  ZXing.BarcodeFormat.UPC_E,
+        ZXing.BarcodeFormat.CODE_128, ZXing.BarcodeFormat.CODE_39,
+        ZXing.BarcodeFormat.ITF, ZXing.BarcodeFormat.QR_CODE, ZXing.BarcodeFormat.DATA_MATRIX
+    ]);
+    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+    zxingReader = new ZXing.MultiFormatReader();
+    zxingReader.setHints(hints);
+    return zxingReader;
+}
+
+// Reads a barcode from a video frame, image or canvas with ZXing (or null)
+function decodeWithZXing(source, srcW, srcH) {
+    const reader = getZXingReader();
+    if (!reader || !srcW || !srcH) return null;
+    // Scale down big frames: faster, and ZXing reads them just as well
+    const scale = Math.min(1, 960 / srcW);
+    const w = Math.round(srcW * scale), h = Math.round(srcH * scale);
+    if (!zxingCanvas) zxingCanvas = document.createElement('canvas');
+    zxingCanvas.width = w; zxingCanvas.height = h;
+    const ctx = zxingCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(source, 0, 0, w, h);
+    try {
+        // Grayscale conversion done here: ZXing's own canvas helper gave
+        // inverted values in testing, so it never found any barcode.
+        const data = ctx.getImageData(0, 0, w, h).data;
+        const gray = new Uint8ClampedArray(w * h);
+        for (let i = 0, j = 0; j < gray.length; i += 4, j++) {
+            gray[j] = data[i + 3] === 0 ? 255 : ((data[i] * 306 + data[i + 1] * 601 + data[i + 2] * 117 + 512) >> 10);
+        }
+        const luminance = new ZXing.RGBLuminanceSource(gray, w, h);
+        const bitmap = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(luminance));
+        const result = reader.decodeWithState(bitmap);
+        return result ? result.getText() : null;
+    } catch(_) {
+        return null;   // NotFoundException = no barcode in this frame
+    } finally {
+        reader.reset();
+    }
+}
+
+async function readBarcodeFromVideo(video) {
+    if (await canUseNativeDetector()) {
         try {
             if (!window.__barcodeDetector) {
                 window.__barcodeDetector = new BarcodeDetector({
@@ -1061,18 +1118,11 @@ async function readBarcodeFromVideo(video) {
         } catch(_) {}
         return null;
     }
-    if (window.ZXing) {
-        try {
-            const c = document.createElement('canvas');
-            c.width  = video.videoWidth  || 640;
-            c.height = video.videoHeight || 480;
-            c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
-            const reader = new ZXing.BrowserMultiFormatReader();
-            const result = reader.decodeFromCanvas(c);
-            return result ? result.getText() : null;
-        } catch(_) { return null; }
+    if (!window.ZXing) {
+        ensureZXing().catch(() => setStatus('Barcode reader failed to load — check your connection.', 'error'));
+        return null;
     }
-    return null;
+    return decodeWithZXing(video, video.videoWidth, video.videoHeight);
 }
 
 async function lookupBarcode(code) {
@@ -1281,16 +1331,148 @@ async function analyzeImageElement(img) {
 }
 
 /* ══════════════════════════════════════════════════════════════
+   CAMERA
+══════════════════════════════════════════════════════════════ */
+const CAMERA_SIZE = { width: { ideal: 1280 }, height: { ideal: 720 } };
+const TORCH_CAM_KEY = 'rh_torch_camera';
+
+// Opens the back camera. If we found a camera with a flashlight before, use that one.
+async function openCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const e = new Error('no mediaDevices'); e.name = isSecureContext ? 'NotSupportedError' : 'SecurityError'; throw e;
+    }
+    let saved = null;
+    try { saved = localStorage.getItem(TORCH_CAM_KEY); } catch(_) {}
+    if (saved) {
+        try {
+            return await navigator.mediaDevices.getUserMedia({ video: { ...CAMERA_SIZE, deviceId: { exact: saved } } });
+        } catch(_) {
+            try { localStorage.removeItem(TORCH_CAM_KEY); } catch(__) {}
+        }
+    }
+    return navigator.mediaDevices.getUserMedia({ video: { ...CAMERA_SIZE, facingMode: { ideal: 'environment' } } });
+}
+
+async function attachStream(video, stream) {
+    video.srcObject = stream;
+    try { await video.play(); } catch(_) {}
+    if (video.readyState < 2) {
+        await new Promise(r => {
+            video.addEventListener('loadeddata', r, { once: true });
+            setTimeout(r, 3000);
+        });
+    }
+}
+
+function cameraErrorMessage(err) {
+    switch (err && err.name) {
+        case 'NotAllowedError':
+        case 'PermissionDeniedError':
+            return 'Camera access was blocked. Allow the camera for this site in your browser settings and try again.';
+        case 'NotFoundError':
+        case 'DevicesNotFoundError':
+        case 'OverconstrainedError':
+            return 'No camera was found on this device.';
+        case 'NotReadableError':
+        case 'TrackStartError':
+            return 'The camera is being used by another app. Close it and try again.';
+        case 'SecurityError':
+            return 'The camera only works on a secure (https://) page.';
+        case 'NotSupportedError':
+            return "This browser can't use the camera.";
+        default:
+            return "Couldn't start the camera. Please try again.";
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════
    FLASHLIGHT
 ══════════════════════════════════════════════════════════════ */
-async function toggleTorch() {
+function trackHasTorch(track) {
+    try { return !!(track && track.getCapabilities && track.getCapabilities().torch); }
+    catch(_) { return false; }
+}
+
+// Phones with several back cameras often open one without a flash.
+// Try the other back cameras and keep the first one that has a torch.
+async function switchToTorchCamera() {
+    if (!activeStream || !navigator.mediaDevices.enumerateDevices) return false;
+    const video = document.getElementById('scannerVideo');
+    const currentTrack = activeStream.getVideoTracks()[0];
+    const currentId = currentTrack?.getSettings?.().deviceId;
+
+    const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && d.deviceId);
+    const others = cams.filter(d => d.deviceId !== currentId);
+    // Only worth trying on devices with more than one camera; prefer ones labelled as back cameras
+    if (!others.length) return false;
+    others.sort((a, b) => (/back|rear|environment/i.test(b.label) ? 1 : 0) - (/back|rear|environment/i.test(a.label) ? 1 : 0));
+
+    // Many phones can't open two cameras at once → release the current one first
+    activeStream.getTracks().forEach(t => t.stop());
+    activeStream = null;
+
+    for (const cam of others.slice(0, 4)) {
+        if (/front|user|facetime/i.test(cam.label)) continue;
+        let stream;
+        try { stream = await navigator.mediaDevices.getUserMedia({ video: { ...CAMERA_SIZE, deviceId: { exact: cam.deviceId } } }); }
+        catch(_) { continue; }
+        if (trackHasTorch(stream.getVideoTracks()[0])) {
+            activeStream = stream;
+            if (video) await attachStream(video, stream);
+            try { localStorage.setItem(TORCH_CAM_KEY, cam.deviceId); } catch(_) {}
+            return true;
+        }
+        stream.getTracks().forEach(t => t.stop());
+    }
+
+    // None had a flash → go back to the original camera
     try {
-        const track = activeStream?.getVideoTracks()[0];
-        if (!track) return;
-        torchOn = !torchOn;
-        await track.applyConstraints({ advanced: [{ torch: torchOn }] });
-        document.getElementById('torchBtn')?.classList.toggle('torch-active', torchOn);
-    } catch(_) {}
+        activeStream = await navigator.mediaDevices.getUserMedia({
+            video: currentId ? { ...CAMERA_SIZE, deviceId: { exact: currentId } } : { ...CAMERA_SIZE, facingMode: { ideal: 'environment' } }
+        });
+        if (video) await attachStream(video, activeStream);
+    } catch(err) {
+        setStatus(cameraErrorMessage(err), 'error');
+    }
+    return false;
+}
+
+let torchBusy = false;
+async function toggleTorch() {
+    const btn = document.getElementById('torchBtn');
+    if (torchBusy || !activeStream) {
+        if (!activeStream) setStatus('Start the camera first, then turn on the flashlight.', 'info');
+        return;
+    }
+    torchBusy = true;
+    try {
+        let track = activeStream.getVideoTracks()[0];
+        if (!trackHasTorch(track)) {
+            setStatus('Looking for a camera with a flashlight…', 'info');
+            const found = await switchToTorchCamera();
+            track = activeStream?.getVideoTracks()[0];
+            if (!found || !track) {
+                btn?.classList.add('torch-unsupported');
+                setStatus("This device or browser doesn't let websites use the flashlight (for example iPhone Safari or a laptop webcam). Try more light instead.", 'error');
+                return;
+            }
+        }
+
+        const want = !torchOn;
+        try {
+            await track.applyConstraints({ advanced: [{ torch: want }] });
+        } catch(_) {
+            await track.applyConstraints({ torch: want });   // some Android versions want it at the top level
+        }
+        torchOn = want;
+        btn?.classList.toggle('torch-active', torchOn);
+        btn?.setAttribute('aria-pressed', String(torchOn));
+        setStatus(torchOn ? 'Flashlight on.' : 'Flashlight off.', 'info');
+    } catch(_) {
+        setStatus("Couldn't switch the flashlight. Try again.", 'error');
+    } finally {
+        torchBusy = false;
+    }
 }
 
 /* ══════════════════════════════════════════════════════════════

@@ -62,6 +62,8 @@ function scoreItem(q, name) {
 
     const words = name.split(' ');
     if (words.some(w => w.startsWith(q))) return 85;
+    // With only 1–2 letters, match the start of a word only ("la" → laptop, not glass)
+    if (q.length < 3) return 0;
     if (name.includes(q)) return 75;
 
     // Typo tolerance: every typed word must be close to some word in the name
@@ -81,7 +83,7 @@ function scoreItem(q, name) {
 }
 
 // Returns [{ key, score }] best first
-function findItemMatches(query, limit = 6) {
+function findItemMatches(query, limit = 8) {
     if (typeof itemDatabase === 'undefined') return [];
     const q = query.trim().toLowerCase().replace(/\s+/g, ' ');
     if (!q) return [];
@@ -96,7 +98,7 @@ function findItemMatches(query, limit = 6) {
         if (!itemDatabase[key]) continue;
         let s = 0;
         if (syn === q) s = 88;
-        else if (q.length >= 3 && syn.startsWith(q)) s = 72;
+        else if (q.length >= 3 && syn.startsWith(q)) s = 72;   // from 3 letters, so 2 letters only show real item names
         else if (q.length >= 4 && editDistance(q, syn) <= allowedTypos(syn)) s = 65;
         if (s > (scores[key] || 0)) scores[key] = s;
     }
@@ -167,7 +169,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function render(showEmpty) {
         const q = searchInput.value;
-        if (!q.trim()) { close(); return; }
+        if (q.trim().length < 2) { close(); return; }   // suggestions start at 2 letters
         matches = findItemMatches(q);
 
         if (!matches.length) {

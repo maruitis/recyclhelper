@@ -8,13 +8,15 @@
 //       • typed + Enter → Photon results re-ranked against the typed words
 //         (typos + missing accents allowed), then Nominatim, then a relaxed
 //         retry; unsure matches show "Did you mean…" buttons
-//  2. Coordinates → drop-off points (Overpass / OpenStreetMap)
-//       • one query per radius step (2.5 km → 8 km → 25 km)
+//  2. Coordinates → drop-off points that accept EXACTLY this item
+//       • ITEM_SPECS says which OSM tags / kinds of places count per item
+//         (book → paper/book containers, book swaps, charity shops — never
+//         a plastic-only container); results are filtered with isExactMatch()
+//       • 10 km first, 30 km if fewer than 3 places were found
+//       • Overpass (complete, often busy) and Nominatim (quick, < 1 s) run at
+//         the same time; quick results show first, Overpass upgrades them
 //       • a backup Overpass server starts if the main one is slow
-//       • if Overpass hasn't answered in 3 s, quick results from Nominatim
-//         are shown; the full Overpass list replaces them when it arrives
 //       • results cached in localStorage for 24 h → repeat searches are instant
-//       • nothing for this item → falls back to general recycling points
 //  3. Walking distances (FOSSGIS OSRM foot router) refine the ranking.
 //       Markers appear straight away with estimates, then update.
 // ════════════════════════════════════════════════════════════
@@ -27,7 +29,7 @@ let pickedPlace   = null;       // place chosen from autofill / geolocation
 const DEFAULT_CENTER = [56.9460, 24.1059];   // Riga
 const CACHE_PREFIX   = 'rh_map:';
 const CACHE_TTL_MS   = 24 * 60 * 60 * 1000;
-const RADIUS_STEPS   = [2500, 8000, 25000];
+const RADIUS_STEPS   = [10000, 30000];
 
 const OVERPASS_ENDPOINTS = [
     'https://overpass-api.de/api/interpreter',
@@ -48,174 +50,105 @@ const VENUE_TYPES = {
     bottle_return:{ label: 'Bottle Return',           color: '#00838f', icon: '🍾' }
 };
 
-// ── Map item name → query group ──────────────────────────────────────────────
-const ITEM_GROUP_MAP = {
-    'plastic bottle':  'plastic',
-    'plastic box':     'plastic',
-    'glass bottle':    'glass',
-    'glass jar':       'glass',
-    'tin can':         'metal',
-    'book':            'paper',
-    'newspaper':       'paper',
-    'paper':           'paper',
-    'cardboard box':   'paper',
-    'sweater':         'textile_clothes',
-    'jeans':           'textile_clothes',
-    'shirts':          'textile_clothes',
-    'shoes':           'textile_shoes',
-    'house textile':   'textile_home',
-    'wooden furniture':'furniture',
-    'laptop':          'electronics',
-    'mobile phone':    'electronics',
-    'batteries':       'batteries',
-    'light bulb':      'hazardous',
-    'pens':            'plastic',
-    'pencils':         'paper'
+// ── What each item needs: places that accept EXACTLY this item ──────────────
+//  tags   → OSM recycling:<tag>=yes values that prove a container / centre takes it
+//  venues → other kinds of places that take it (keys of VENUES below)
+//  phrases→ Nominatim search words for the quick results
+//  tip    → shown when nothing is found nearby
+const VENUES = {
+    bottle_return:   { filter: '["vending"="bottle_return"]',                      test: t => t.vending === 'bottle_return' },
+    public_bookcase: { filter: '["amenity"="public_bookcase"]',                    test: t => t.amenity === 'public_bookcase' },
+    used_books:      { filter: '["shop"="books"]["second_hand"~"yes|only"]',       test: t => t.shop === 'books' && /yes|only/.test(t.second_hand || '') },
+    charity:         { filter: '["shop"="charity"]',                               test: t => t.shop === 'charity' },
+    used_clothes:    { filter: '["shop"="clothes"]["second_hand"~"yes|only"]',     test: t => t.shop === 'clothes' && /yes|only/.test(t.second_hand || '') },
+    clothing_bank:   { filter: '["social_facility"="clothing_bank"]',              test: t => t.social_facility === 'clothing_bank' },
+    animal_shelter:  { filter: '["amenity"="animal_shelter"]',                     test: t => t.amenity === 'animal_shelter' },
+    used_furniture:  { filter: '["shop"="furniture"]["second_hand"~"yes|only"]',   test: t => t.shop === 'furniture' && /yes|only/.test(t.second_hand || '') },
+    antiques:        { filter: '["shop"="antiques"]',                              test: t => t.shop === 'antiques' },
+    electronics_fix: { filter: '["craft"="electronics_repair"]',                   test: t => t.craft === 'electronics_repair' },
+    phone_fix:       { filter: '["shop"="mobile_phone"]["repair"~"yes|only"]',     test: t => t.shop === 'mobile_phone' && /yes|only/.test(t.repair || '') },
+    battery_point:   { filter: '["amenity"="waste_disposal"]["waste"~"batteries"]', test: t => t.amenity === 'waste_disposal' && /batteries/.test(t.waste || '') }
 };
 
-const GROUP_LABELS = {
-    plastic: 'plastic', glass: 'glass', metal: 'metal', paper: 'paper',
-    textile_clothes: 'clothes', textile_shoes: 'shoes', textile_home: 'home textiles',
-    furniture: 'furniture', electronics: 'electronics', batteries: 'batteries',
-    hazardous: 'hazardous waste', general: 'recyclables'
+const ITEM_SPECS = {
+    plastic_bottle: { label: 'plastic bottles',   tags: ['plastic_bottles', 'PET', 'plastic', 'plastic_packaging'], venues: ['bottle_return'],
+                      phrases: ['recycling point'], tip: 'Shops with a deposit-return machine also take most drink bottles.' },
+    plastic_box:    { label: 'plastic containers', tags: ['plastic', 'plastic_packaging'], venues: [],
+                      phrases: ['recycling point'], tip: 'Clean plastic packaging usually goes in the yellow/plastic container at home.' },
+    glass_bottle:   { label: 'glass bottles',     tags: ['glass_bottles', 'glass'], venues: ['bottle_return'],
+                      phrases: ['recycling point'], tip: 'Bottles with a deposit can go back to the shop.' },
+    glass_jar:      { label: 'glass jars',        tags: ['glass', 'glass_bottles'], venues: [],
+                      phrases: ['recycling point'], tip: 'Jars go in the same container as glass bottles, without lids.' },
+    tin_can:        { label: 'cans',              tags: ['cans', 'metal_packaging', 'aluminium', 'metal'], venues: [],
+                      phrases: ['recycling point'], tip: 'Food tins usually go in the plastic & metal container at home.' },
+    scrap_metal:    { label: 'scrap metal',       tags: ['scrap_metal', 'metal'], venues: [],
+                      phrases: ['recycling point'], tip: 'Scrap metal yards and recycling centres accept iron and steel.' },
+    book:           { label: 'books',             tags: ['books', 'paper'], venues: ['public_bookcase', 'used_books', 'charity'],
+                      phrases: ['recycling point', 'charity shop'], tip: 'Libraries, schools and charity shops often take books in good condition.' },
+    newspaper:      { label: 'newspapers',        tags: ['newspaper', 'magazines', 'paper'], venues: [],
+                      phrases: ['recycling point'], tip: 'Newspapers go in the blue / paper container at home.' },
+    paper:          { label: 'paper',             tags: ['paper', 'newspaper', 'magazines'], venues: [],
+                      phrases: ['recycling point'], tip: 'Clean paper goes in the blue / paper container at home.' },
+    cardboard:      { label: 'cardboard',         tags: ['cardboard', 'paper_packaging', 'paper'], venues: [],
+                      phrases: ['recycling point'], tip: 'Flattened boxes go in the paper container at home.' },
+    clothes:        { label: 'clothes',           tags: ['clothes', 'textiles'], venues: ['charity', 'used_clothes', 'clothing_bank'],
+                      phrases: ['recycling point', 'charity shop'], tip: 'Charity shops and clothing banks take clean clothes.' },
+    shoes:          { label: 'shoes',             tags: ['shoes'], venues: ['charity'],
+                      phrases: ['recycling point', 'charity shop'], tip: 'Many charity shops and some shoe stores collect old shoes.' },
+    home_textile:   { label: 'home textiles',     tags: ['textiles', 'clothes'], venues: ['charity', 'animal_shelter', 'clothing_bank'],
+                      phrases: ['recycling point', 'charity shop'], tip: 'Animal shelters are often happy to get old towels and blankets.' },
+    furniture:      { label: 'furniture',         tags: ['furniture', 'wood'], venues: ['used_furniture', 'antiques'],
+                      phrases: ['recycling point', 'second hand shop'], tip: 'Your municipality usually has bulky-waste pickup days.' },
+    laptop:         { label: 'laptops & electronics', tags: ['electronics', 'computers', 'small_appliances', 'electrical_items', 'electrical_appliances', 'weee'],
+                      venues: ['electronics_fix'], phrases: ['recycling point'], tip: 'Shops that sell electronics must take old devices back in the EU.' },
+    phone:          { label: 'phones & electronics', tags: ['mobile_phones', 'electronics', 'small_appliances', 'electrical_items', 'weee'],
+                      venues: ['electronics_fix', 'phone_fix'], phrases: ['recycling point'], tip: 'Phone shops often collect old phones.' },
+    batteries:      { label: 'batteries',         tags: ['batteries'], venues: ['battery_point'],
+                      phrases: ['recycling point'], tip: 'Almost every supermarket and electronics shop has a free battery box.' },
+    light_bulb:     { label: 'light bulbs',       tags: ['light_bulbs', 'fluorescent_tubes', 'low_energy_bulbs'], venues: [],
+                      phrases: ['recycling point'], tip: 'DIY and lighting stores usually collect old bulbs.' },
+    writing:        { label: 'pens & pencils',    tags: ['writing_instruments', 'pens'], venues: [],
+                      phrases: ['recycling point'], tip: 'Pens and pencils usually go in general waste. Some schools and offices collect pens for recycling.' }
 };
 
-// ── OSM filters per group (each is queried as nwr = nodes, ways, relations) ─
-const GROUP_FILTERS = {
-    plastic: [
-        '["amenity"="recycling"]["recycling:plastic"="yes"]',
-        '["amenity"="recycling"]["recycling:plastic_bottles"="yes"]',
-        '["amenity"="recycling"]["recycling:plastic_packaging"="yes"]',
-        '["recycling_type"="centre"]',
-        '["vending"="bottle_return"]'
-    ],
-    glass: [
-        '["amenity"="recycling"]["recycling:glass"="yes"]',
-        '["amenity"="recycling"]["recycling:glass_bottles"="yes"]',
-        '["recycling_type"="centre"]',
-        '["vending"="bottle_return"]'
-    ],
-    metal: [
-        '["amenity"="recycling"]["recycling:cans"="yes"]',
-        '["amenity"="recycling"]["recycling:scrap_metal"="yes"]',
-        '["amenity"="recycling"]["recycling:metal"="yes"]',
-        '["recycling_type"="centre"]'
-    ],
-    paper: [
-        '["amenity"="recycling"]["recycling:paper"="yes"]',
-        '["amenity"="recycling"]["recycling:cardboard"="yes"]',
-        '["amenity"="recycling"]["recycling:books"="yes"]',
-        '["amenity"="recycling"]["recycling:magazines"="yes"]',
-        '["recycling_type"="centre"]',
-        '["amenity"="library"]',
-        '["shop"="books"]["second_hand"="yes"]',
-        '["shop"="second_hand"]["books"="yes"]',
-        '["shop"="charity"]'
-    ],
-    textile_clothes: [
-        '["amenity"="recycling"]["recycling:clothes"="yes"]',
-        '["amenity"="recycling"]["recycling:textiles"="yes"]',
-        '["amenity"="recycling"]["recycling:shoes"="yes"]',
-        '["recycling_type"="centre"]',
-        '["shop"="charity"]',
-        '["shop"="clothes"]["second_hand"="yes"]',
-        '["shop"="second_hand"]',
-        '["shop"="vintage"]',
-        '["shop"="consignment"]',
-        '["amenity"="animal_shelter"]',
-        '["social_facility"="shelter"]',
-        '["social_facility"="clothing_bank"]'
-    ],
-    textile_shoes: [
-        '["amenity"="recycling"]["recycling:shoes"="yes"]',
-        '["amenity"="recycling"]["recycling:clothes"="yes"]',
-        '["amenity"="recycling"]["recycling:textiles"="yes"]',
-        '["recycling_type"="centre"]',
-        '["shop"="charity"]',
-        '["shop"="shoes"]["second_hand"="yes"]',
-        '["shop"="second_hand"]',
-        '["social_facility"="shelter"]',
-        '["social_facility"="clothing_bank"]'
-    ],
-    textile_home: [
-        '["amenity"="recycling"]["recycling:textiles"="yes"]',
-        '["amenity"="recycling"]["recycling:clothes"="yes"]',
-        '["recycling_type"="centre"]',
-        '["shop"="charity"]',
-        '["amenity"="animal_shelter"]',
-        '["social_facility"="shelter"]',
-        '["social_facility"="clothing_bank"]'
-    ],
-    furniture: [
-        '["amenity"="recycling"]["recycling:furniture"="yes"]',
-        '["amenity"="recycling"]["recycling:wood"="yes"]',
-        '["recycling_type"="centre"]',
-        '["shop"="charity"]',
-        '["shop"="furniture"]["second_hand"="yes"]',
-        '["shop"="second_hand"]',
-        '["shop"="pawnbroker"]',
-        '["shop"="antiques"]'
-    ],
-    electronics: [
-        '["amenity"="recycling"]["recycling:electronics"="yes"]',
-        '["amenity"="recycling"]["recycling:small_appliances"="yes"]',
-        '["amenity"="recycling"]["recycling:computers"="yes"]',
-        '["amenity"="recycling"]["recycling:electrical_appliances"="yes"]',
-        '["recycling_type"="centre"]',
-        '["repair"="electronics"]',
-        '["craft"="electronics_repair"]',
-        '["shop"="electronics"]["repair"="yes"]',
-        '["shop"="mobile_phone"]["repair"="yes"]',
-        '["shop"="computer_repair"]',
-        '["shop"="pawnbroker"]',
-        '["shop"="second_hand"]["electronics"="yes"]',
-        '["shop"="electronics"]["second_hand"="yes"]'
-    ],
-    batteries: [
-        '["amenity"="recycling"]["recycling:batteries"="yes"]',
-        '["recycling_type"="centre"]',
-        '["amenity"="waste_disposal"]["waste"="hazardous"]',
-        '["amenity"="waste_disposal"]["waste"="batteries"]',
-        '["hazmat"="yes"]'
-    ],
-    hazardous: [
-        '["amenity"="recycling"]["recycling:light_bulbs"="yes"]',
-        '["amenity"="recycling"]["recycling:fluorescent_tubes"="yes"]',
-        '["amenity"="recycling"]["recycling:batteries"="yes"]',
-        '["amenity"="recycling"]["recycling:electrical_appliances"="yes"]',
-        '["recycling_type"="centre"]',
-        '["amenity"="waste_disposal"]["waste"="hazardous"]',
-        '["amenity"="waste_disposal"]["waste"="electrical"]',
-        '["hazmat"="yes"]'
-    ],
-    general: [
-        '["amenity"="recycling"]',
-        '["recycling_type"="centre"]'
-    ]
+// Item name → spec
+const ITEM_SPEC_MAP = {
+    'plastic bottle': 'plastic_bottle', 'plastic box': 'plastic_box',
+    'glass bottle': 'glass_bottle', 'glass jar': 'glass_jar',
+    'tin can': 'tin_can',
+    'book': 'book', 'newspaper': 'newspaper', 'paper': 'paper', 'cardboard box': 'cardboard',
+    'sweater': 'clothes', 'jeans': 'clothes', 'shirts': 'clothes',
+    'shoes': 'shoes', 'house textile': 'home_textile',
+    'wooden furniture': 'furniture',
+    'laptop': 'laptop', 'mobile phone': 'phone',
+    'batteries': 'batteries', 'light bulb': 'light_bulb',
+    'pens': 'writing', 'pencils': 'writing'
 };
 
-// Tags that prove a place accepts this group (used to rank + label results)
-const EXACT_TAGS = {
-    plastic:         ['recycling:plastic', 'recycling:plastic_bottles', 'recycling:plastic_packaging'],
-    glass:           ['recycling:glass', 'recycling:glass_bottles'],
-    metal:           ['recycling:cans', 'recycling:scrap_metal', 'recycling:metal'],
-    paper:           ['recycling:paper', 'recycling:cardboard', 'recycling:books', 'recycling:magazines'],
-    textile_clothes: ['recycling:clothes', 'recycling:textiles'],
-    textile_shoes:   ['recycling:shoes', 'recycling:clothes'],
-    textile_home:    ['recycling:textiles', 'recycling:clothes'],
-    furniture:       ['recycling:furniture', 'recycling:wood'],
-    electronics:     ['recycling:electronics', 'recycling:small_appliances', 'recycling:computers', 'recycling:electrical_appliances'],
-    batteries:       ['recycling:batteries'],
-    hazardous:       ['recycling:light_bulbs', 'recycling:fluorescent_tubes'],
-    general:         []
-};
+// Generic recycling (no item chosen)
+ITEM_SPECS.general = { label: 'recyclables', tags: [], venues: [], phrases: ['recycling point'], generic: true,
+                       tip: 'Your municipality can tell you where the nearest recycling point is.' };
 
+// Kept for popups: "✓ takes <label>"
+const GROUP_LABELS = Object.fromEntries(Object.entries(ITEM_SPECS).map(([k, s]) => [k, s.label]));
+
+// Does this place accept exactly this item?
 function isExactMatch(tags, group) {
-    if (group === 'glass' || group === 'plastic') {
-        if (tags.vending === 'bottle_return') return true;
-    }
-    if (group === 'batteries' && tags.amenity === 'waste_disposal') return true;
-    return (EXACT_TAGS[group] || []).some(k => tags[k] === 'yes');
+    const spec = ITEM_SPECS[group];
+    if (!spec || !tags) return false;
+    if (spec.generic) return tags.amenity === 'recycling' || tags.recycling_type === 'centre';
+    if (spec.tags.some(t => tags['recycling:' + t] === 'yes')) return true;
+    return spec.venues.some(v => VENUES[v].test(tags));
+}
+
+// Overpass filters for a spec
+function specFilters(group) {
+    const spec = ITEM_SPECS[group] || ITEM_SPECS.general;
+    if (spec.generic) return ['["amenity"="recycling"]', '["recycling_type"="centre"]'];
+    return [
+        ...spec.tags.map(t => `["recycling:${t}"="yes"]`),
+        ...spec.venues.map(v => VENUES[v].filter)
+    ];
 }
 
 // ── Small helpers ────────────────────────────────────────────────────────────
@@ -239,7 +172,7 @@ function cacheSet(key, value) {
     catch (_) {
         // Storage full → drop old map cache entries and try once more
         try {
-            Object.keys(localStorage).filter(k => k.startsWith(CACHE_PREFIX + 'ov:')).forEach(k => localStorage.removeItem(k));
+            Object.keys(localStorage).filter(k => k.startsWith(CACHE_PREFIX + 'ov') || k.startsWith(CACHE_PREFIX + 'q')).forEach(k => localStorage.removeItem(k));
             write();
         } catch (__) { /* ignore */ }
     }
@@ -266,17 +199,22 @@ function getCurrentItem() {
     } catch (_) { return ''; }
 }
 
-// Item group, refined by the material chosen on item.html
-// (e.g. a laptop's Lithium battery → battery drop-offs)
-function getSearchGroup(itemName) {
-    let group = ITEM_GROUP_MAP[itemName] || 'general';
+// The material chosen on item.html for this item (null if none / stale)
+function getChosenMaterial(itemName) {
     try {
         const item = typeof itemDatabase !== 'undefined' ? itemDatabase[itemName] : null;
         const mats = item && typeof materialGroups !== 'undefined' ? materialGroups[item.group] : null;
-        const mat  = mats && mats.find(m => m.name === localStorage.getItem('selectedMaterial'));
-        if (mat?.bin === 'special') group = 'batteries';
-        if (mat?.bin === 'scrap')   group = 'metal';
-    } catch (_) {}
+        return (mats && mats.find(m => m.name === localStorage.getItem('selectedMaterial'))) || null;
+    } catch (_) { return null; }
+}
+
+// Which places to look for: the item, refined by its material
+// (e.g. a laptop's Lithium battery → battery drop-offs, iron → scrap metal)
+function getSearchGroup(itemName) {
+    let group = ITEM_SPEC_MAP[itemName] || 'general';
+    const mat = getChosenMaterial(itemName);
+    if (mat?.bin === 'special') group = 'batteries';
+    if (mat?.bin === 'scrap')   group = 'scrap_metal';
     return group;
 }
 
@@ -449,7 +387,7 @@ async function geocode(query) {
 // ════════════════════════════════════════════════════════════
 
 function buildItemOverpassQuery(group, lat, lon, radius) {
-    const filters = GROUP_FILTERS[group] || GROUP_FILTERS.general;
+    const filters = specFilters(group);
     const ar = `(around:${radius},${lat.toFixed(5)},${lon.toFixed(5)})`;
     return `[out:json][timeout:20];\n(\n${filters.map(f => `  nwr${f}${ar};`).join('\n')}\n);\nout center tags qt;`;
 }
@@ -524,106 +462,90 @@ function cleanElements(elements, lat, lon) {
         .map(({ d, ...p }) => p);
 }
 
-// ── Quick backup source: Nominatim POI search (answers in < 1 s) ────────────
+// ── Quick source: Nominatim POI search (answers in < 1 s) ────────────────────
 // Overpass is the complete source but its public servers are often busy.
-// Nominatim only knows named/searchable places, but it is fast.
-const QUICK_PHRASES = {
-    textile_clothes: ['recycling point', 'charity shop'],
-    textile_shoes:   ['recycling point', 'charity shop'],
-    textile_home:    ['recycling point', 'charity shop'],
-    furniture:       ['charity shop', 'second hand shop'],
-    default:         ['recycling point']
-};
-
+// Nominatim knows fewer places, but it is fast — so both run at the same time.
 async function quickPlaces(group, lat, lon, radius) {
-    const dLat = radius / 111000;
-    const dLon = radius / (111000 * Math.cos(lat * Math.PI / 180));
+    const r = Math.min(radius, 15000);
+    const dLat = r / 111000;
+    const dLon = r / (111000 * Math.cos(lat * Math.PI / 180));
     const viewbox = `${lon - dLon},${lat + dLat},${lon + dLon},${lat - dLat}`;
-    const phrases = QUICK_PHRASES[group] || QUICK_PHRASES.default;
+    const phrases = (ITEM_SPECS[group] || ITEM_SPECS.general).phrases;
     const elements = [];
 
     for (const phrase of phrases) {
         await nominatimTurn();
         const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(phrase)}&viewbox=${viewbox}&bounded=1&limit=40&format=jsonv2&extratags=1`;
         const data = await fetchJSON(url, { headers: { 'Accept-Language': 'en' } }, 6000);
-        for (const r of data || []) {
-            const tags = { ...(r.extratags || {}), [r.category]: r.type };
-            if (r.name) tags.name = r.name;
-            elements.push({ type: r.osm_type, id: r.osm_id, lat: parseFloat(r.lat), lon: parseFloat(r.lon), tags });
+        for (const res of data || []) {
+            const tags = { ...(res.extratags || {}), [res.category]: res.type };
+            if (res.name) tags.name = res.name;
+            elements.push({ type: res.osm_type, id: res.osm_id, lat: parseFloat(res.lat), lon: parseFloat(res.lon), tags });
         }
     }
-
-    // Keep places that fit this item: confirmed tags, recycling centres and shops
-    const fits = el => group === 'general'
-        || isExactMatch(el.tags, group)
-        || el.tags.recycling_type === 'centre'
-        || !!el.tags.shop;
-    return cleanElements(elements.filter(fits), lat, lon)
-        .filter(p => haversine(lat, lon, p.lat, p.lon) * 1000 <= radius * 1.1);
+    // Only places that accept exactly this item
+    return cleanElements(elements.filter(el => isExactMatch(el.tags, group)), lat, lon)
+        .filter(p => haversine(lat, lon, p.lat, p.lon) * 1000 <= radius);
 }
 
-// Gets places for one radius. Overpass first; if it is slow (> 3 s) or fails,
-// quick Nominatim results are returned and onUpgrade(places) is called later
-// if Overpass still delivers the full list.
+// Gets places for one radius. Overpass and the quick search start together;
+// whichever brings results first is shown. If Overpass answers after the quick
+// results, onUpgrade(fullList) is called so the map can be redrawn.
 function fetchPlaces(group, lat, lon, radius, onUpgrade) {
-    const key = `ov:${group}:${lat.toFixed(3)}:${lon.toFixed(3)}:${radius}`;
-    const cached = cacheGet(key);
+    const key = `v2:${group}:${lat.toFixed(3)}:${lon.toFixed(3)}:${radius}`;
+    const cached = cacheGet('ov' + key);
     if (cached) return Promise.resolve(cached);
     const quickCached = cacheGet('q' + key);
 
     return new Promise((resolve, reject) => {
-        let settled = false, overpassDone = false, quickStarted = false, quickFailed = false, quickEmpty = false, overpassFailed = false;
+        let settled = false;
+        let overpassState = 'running';   // running | done | failed
+        let quickState = 'running';      // running | found | empty | failed
+        let emptyTimer = null;
+
+        const finish = (value, isError) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(emptyTimer);
+            isError ? reject(value) : resolve(value);
+        };
 
         // Quick results from an earlier visit → show instantly, Overpass upgrades later
-        if (quickCached && quickCached.length) {
-            settled = true;
-            quickStarted = true;
-            resolve(quickCached);
-        }
-
-        const startQuick = () => {
-            if (quickStarted || overpassDone) return;
-            quickStarted = true;
+        if (quickCached && quickCached.length) { quickState = 'found'; finish(quickCached); }
+        else {
             quickPlaces(group, lat, lon, radius)
                 .then(places => {
-                    if (places.length) cacheSet('q' + key, places);
-                    if (settled) return;
-                    if (places.length || overpassFailed) { settled = true; resolve(places); }
-                    else {
-                        // Quick search found nothing → give Overpass 4 s more, then move on
-                        quickEmpty = true;
-                        setTimeout(() => { if (!settled) { settled = true; resolve([]); } }, 4000);
-                    }
+                    if (places.length) { cacheSet('q' + key, places); quickState = 'found'; finish(places); return; }
+                    quickState = 'empty';
+                    if (overpassState === 'failed') finish([]);
+                    // Nothing quick → wait for Overpass, but not forever
+                    else emptyTimer = setTimeout(() => finish([]), 6000);
                 })
                 .catch(err => {
-                    quickFailed = true;
-                    if (!settled && overpassFailed) { settled = true; reject(err); }
+                    quickState = 'failed';
+                    if (overpassState === 'failed') finish(err, true);
                 });
-        };
+        }
 
         overpassFetch(buildItemOverpassQuery(group, lat, lon, radius))
             .then(data => {
-                overpassDone = true;
-                const places = cleanElements(data.elements || [], lat, lon);
-                cacheSet(key, places);
-                if (!settled) { settled = true; resolve(places); }
-                else if (onUpgrade) onUpgrade(places);
+                overpassState = 'done';
+                const places = cleanElements((data.elements || []).filter(el => isExactMatch(el.tags, group)), lat, lon);
+                cacheSet('ov' + key, places);
+                if (!settled) finish(places);
+                else if (onUpgrade && places.length) onUpgrade(places);
             })
             .catch(err => {
-                overpassFailed = true;
-                if (settled) return;
-                if (quickFailed) { settled = true; reject(err); }
-                else if (quickEmpty) { settled = true; resolve([]); }
-                else if (!quickStarted) startQuick();
-                // quick still running → it settles the promise when it finishes
+                overpassState = 'failed';
+                if (quickState === 'failed') finish(err, true);
+                else if (quickState === 'empty') finish([]);
+                // quick still running → it settles the promise
             });
-
-        setTimeout(startQuick, 3000);
     });
 }
 
-// Widens the search step by step. Falls back to general recycling if needed.
-// onUpgrade(places) fires if fuller Overpass data arrives after quick results.
+// Searches 10 km first, then 30 km if fewer than 3 places were found.
+// Only places that accept exactly this item are returned (no "general" fallback).
 async function findPlaces(group, lat, lon, onProgress, onUpgrade) {
     let places = [];
     let radius = RADIUS_STEPS[0];
@@ -637,20 +559,9 @@ async function findPlaces(group, lat, lon, onProgress, onUpgrade) {
         const token = {};
         final = token;
         places = await fetchPlaces(group, lat, lon, radius, upgradeFor(token));
-        if (places.length >= 5) break;
-        // Nothing at all close by → skip straight to the widest search
-        if (places.length === 0 && i === 0) i = RADIUS_STEPS.length - 2;
+        if (places.length >= 3) break;
     }
-
-    let fallback = false;
-    if (places.length === 0 && group !== 'general') {
-        if (onProgress) onProgress(radius, true);
-        const token = {};
-        final = token;
-        places = await fetchPlaces('general', lat, lon, RADIUS_STEPS[RADIUS_STEPS.length - 1], upgradeFor(token));
-        fallback = places.length > 0;
-    }
-    return { places, radius, fallback };
+    return { places, radius, fallback: false };
 }
 
 // ── Determine venue type from OSM tags ───────────────────────────────────────
@@ -947,15 +858,23 @@ async function findCenters(place) {
         revealMap();
         renderMarkers(place, [], group);
         mapInstance.setView([place.lat, place.lon], 15);
-        setMapStatus(`Finding places for <b>${esc(what)}</b> near ${esc(place.main)}…`, 'loading');
+
+        // Material chosen on item.html that no drop-off point takes (e.g. borosilicate glass)
+        const material = getChosenMaterial(itemName);
+        if (material && material.bin === 'general') {
+            setMapStatus(`<b>${esc(material.name)}</b> isn't accepted at drop-off points. ${esc(material.binNote || '')} It goes in general (mixed) waste.`,
+                'warn', [{ label: 'Change address', onClick: showAddressOverlay }]);
+            return;
+        }
+
+        const label = (ITEM_SPECS[group] || ITEM_SPECS.general).label;
+        setMapStatus(`Finding places that take <b>${esc(label)}</b> near ${esc(place.main)}…`, 'loading');
 
         // 3. Find drop-off points
         const { places, radius, fallback } = found = await findPlaces(group, place.lat, place.lon,
-            (r, isFallback) => {
+            r => {
                 if (stale()) return;
-                setMapStatus(isFallback
-                    ? `Nothing for <b>${esc(what)}</b> nearby. Looking for any recycling point…`
-                    : `Nothing close by yet. Searching within ${fmtDist(r)}…`, 'loading');
+                setMapStatus(`Few places close by. Searching within ${fmtDist(r)}…`, 'loading');
             },
             // Fuller data arrived late from Overpass → redraw with it
             fullList => {
@@ -982,13 +901,14 @@ async function findCenters(place) {
         const what = itemName ? itemName : 'recycling';
 
         if (!places.length) {
+            const spec = ITEM_SPECS[group] || ITEM_SPECS.general;
             renderMarkers(place, [], group);
             setMapStatus(
-                `No drop-off points found within ${fmtDist(RADIUS_STEPS[RADIUS_STEPS.length - 1])} of <b>${esc(place.main)}</b>.
-                 Your municipality's waste service can tell you where to bring it. Many shops also take back batteries, bulbs and electronics.`,
+                `No places that take <b>${esc(spec.label)}</b> found within ${fmtDist(RADIUS_STEPS[RADIUS_STEPS.length - 1])} of <b>${esc(place.main)}</b>.
+                 ${esc(spec.tip)}`,
                 'warn',
                 [
-                    { label: 'Search online', href: `https://www.google.com/maps/search/recycling+centre/@${place.lat},${place.lon},11z` },
+                    { label: 'Search online', href: `https://www.google.com/maps/search/${encodeURIComponent(spec.label + ' recycling')}/@${place.lat},${place.lon},12z` },
                     { label: 'Change address', onClick: showAddressOverlay }
                 ]);
             return;
@@ -1150,7 +1070,7 @@ function setupAddressAutofill(input) {
         pickedPlace = null;
         clearTimeout(timer);
         const q = input.value.trim();
-        if (q.length < 3) { if (!q) showRecent(); else close(); return; }
+        if (q.length < 2) { if (!q) showRecent(); else close(); return; }
         timer = setTimeout(async () => {
             if (ctrl) ctrl.abort();
             ctrl = new AbortController();
