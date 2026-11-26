@@ -6049,3 +6049,23 @@ nav {
 
 /* Scanner: flashlight not available on this device */
 .scanner-torch-btn.torch-unsupported { opacity: 0.4; filter: grayscale(1); }
+
+/* ── Site footer / copyright ───────────────────────────────── */
+.site-footer {
+    position: relative;
+    z-index: 1;
+    margin-top: 40px;
+    padding: 14px 16px;
+    text-align: center;
+}
+.site-footer p {
+    margin: 0;
+    font-family: "Inter", "DM Sans", sans-serif;
+    font-size: 13px;
+    letter-spacing: 0.02em;
+    color: rgba(12, 54, 95, 0.75);
+}
+[data-theme="dark"] .site-footer p { color: rgba(160, 200, 232, 0.7); }
+[data-theme="sky"]  .site-footer p { color: rgba(10, 48, 96, 0.7); }
+/* Home page: keep the footer above the fixed slogan strip */
+body:has(#site-slogan) .site-footer { margin-bottom: 48px; }
