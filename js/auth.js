@@ -23,6 +23,45 @@
     return window.supabase;
   }
 
+  // ── Result of a confirmation-email link ─────────────────────
+  // Supabase sends people back with e.g. #access_token=…&type=signup
+  // or #error_code=otp_expired&error_description=…  Read it now,
+  // before supabase-js removes it from the address bar.
+  const emailLinkResult = (function () {
+    try {
+      const h = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+      const q = new URLSearchParams(window.location.search);
+      const get = (k) => h.get(k) || q.get(k);
+      if (get("error_code") || get("error")) {
+        return { error: get("error_code") || get("error"), description: get("error_description") || "" };
+      }
+      if (get("type") && (h.get("access_token") || q.get("code") || q.get("token_hash"))) {
+        return { type: get("type") };
+      }
+    } catch (_) {}
+    return null;
+  })();
+
+  // Where confirmation links should bring people back to
+  function confirmRedirectUrl() {
+    return window.location.origin + "/index.html";
+  }
+
+  async function resendConfirmation(email) {
+    const { error } = await client().auth.resend({
+      type: "signup",
+      email,
+      options: { emailRedirectTo: confirmRedirectUrl() }
+    });
+    if (!error) return null;
+    const m = error.message || "";
+    if (/after \d+ seconds|rate limit|too many/i.test(m)) {
+      const s = (m.match(/after (\d+) seconds/) || [])[1];
+      return s ? `Please wait ${s} seconds before asking for another email.` : "Please wait a minute before asking for another email.";
+    }
+    return m || "Couldn't send the email. Please try again.";
+  }
+
   function currentPath() {
     return window.location.pathname || "";
   }
@@ -357,11 +396,19 @@
       b.addEventListener("click", () => onChip && onChip(b.dataset.chip)));
   }
 
-  function setFormMsg(text, kind = "err", linkHtml = "") {
+  // resendEmail: show a "Send a new confirmation email" button for this address
+  function setFormMsg(text, kind = "err", resendEmail = "") {
     const el = document.getElementById("auth-form-msg");
     if (!el) return;
     el.className = "auth-form-msg " + (text ? kind : "");
-    el.innerHTML = escapeHtml(text || "") + (linkHtml ? " " + linkHtml : "");
+    el.innerHTML = escapeHtml(text || "") +
+      (resendEmail ? `<br><button type="button" class="auth-link" id="auth-resend-btn">Send a new confirmation email</button>` : "");
+    const btn = document.getElementById("auth-resend-btn");
+    if (btn) btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      const err = await resendConfirmation(resendEmail);
+      setFormMsg(err || `New confirmation email sent to ${maskEmail(resendEmail)}. Check your inbox (and spam folder).`, err ? "err" : "ok");
+    });
   }
 
   function clearMessages() {
@@ -389,6 +436,7 @@
       box.innerHTML = `${closeBtn()}
         <h2 id="auth-title">Log in</h2>
         <p class="auth-sub">Welcome back to RecycleHelper</p>
+        ${opts.notice ? `<p class="auth-form-msg ${opts.noticeKind || "ok"}" style="margin:0 0 12px">${escapeHtml(opts.notice)}</p>` : ""}
         <form id="auth-form" novalidate>
           ${field("auth-login", "Username", "text", 'autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="Your username or email"')}
           ${field("auth-password", "Password", "password", 'autocomplete="current-password" placeholder="Your password"')}
@@ -427,7 +475,7 @@
 
     else if (view === "menu") {
       const name = opts.name ? "@" + escapeHtml(opts.name) : "";
-      const title = opts.newAccount ? "Account created!" : opts.welcome ? "You're logged in!" : "Your account";
+      const title = opts.confirmed ? "Email confirmed!" : opts.newAccount ? "Account created!" : opts.welcome ? "You're logged in!" : "Your account";
       box.innerHTML = `${closeBtn()}
         <h2 id="auth-title">${title}</h2>
         <p class="auth-sub">${name ? `Hi, <b>${name}</b>! ` : ""}Where would you like to go?</p>
@@ -458,7 +506,44 @@
         <p class="auth-sub">We sent a confirmation link to <b>${escapeHtml(opts.email || "your email")}</b>.
           Click it, then come back and log in with your username <b>${escapeHtml(opts.username || "")}</b>.</p>
         <button type="button" class="auth-btn" data-act="login">Go to log in</button>
-        <div class="auth-links">${guestLink()}</div>`;
+        <p class="auth-form-msg" id="auth-form-msg" aria-live="polite"></p>
+        <div class="auth-links">
+          <button type="button" class="auth-link" id="auth-resend-again">Didn't get it? Send the email again</button>
+          ${guestLink()}
+        </div>`;
+      document.getElementById("auth-resend-again").addEventListener("click", async (e) => {
+        e.target.disabled = true;
+        const err = await resendConfirmation(opts.email);
+        setFormMsg(err || "Sent again. Check your inbox and spam folder.", err ? "err" : "ok");
+        e.target.disabled = false;
+      });
+    }
+
+    else if (view === "link-expired") {
+      box.innerHTML = `${closeBtn()}
+        <h2 id="auth-title">Link expired</h2>
+        <p class="auth-sub">This confirmation link has expired or was already used.
+          If you already confirmed, just log in. Otherwise we can send you a new link.</p>
+        <form id="auth-form" novalidate>
+          ${field("auth-email", "Email", "email", 'autocomplete="email" placeholder="The email you signed up with"')}
+          <button type="submit" class="auth-btn" id="auth-submit">Send a new link</button>
+          <p class="auth-form-msg" id="auth-form-msg" aria-live="polite"></p>
+        </form>
+        <div class="auth-links">
+          <button type="button" class="auth-link" data-act="login">Log in</button>
+          ${guestLink()}
+        </div>`;
+      document.getElementById("auth-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        clearMessages();
+        const email = document.getElementById("auth-email").value.trim();
+        const eErr = validateEmail(email);
+        if (eErr) { setFieldMsg("auth-email", eErr); return; }
+        setBusy(true, "Sending…");
+        const err = await resendConfirmation(email);
+        setBusy(false);
+        setFormMsg(err || `New link sent to ${maskEmail(email)}. Check your inbox (and spam folder).`, err ? "err" : "ok");
+      });
     }
 
     // Shared buttons
@@ -568,7 +653,7 @@
           setFormMsg(`Too many wrong passwords. Please wait ${Math.max(1, Math.ceil((res.retry_after || 60) / 60))} min and try again.`);
           return;
         case "not_confirmed":
-          setFormMsg(`Please confirm your email first. We sent a link to ${maskEmail(res.email)}.`);
+          setFormMsg(`Please confirm your email first. We sent a link to ${maskEmail(res.email)}.`, "err", res.email);
           return;
         case "missing":
           setFormMsg("Enter your username and password.");
@@ -589,7 +674,7 @@
       const { data, error } = await client().auth.signInWithPassword({ email, password });
       if (error) {
         const m = error.message || "";
-        if (/email not confirmed/i.test(m)) setFormMsg(`Please confirm your email first. We sent a link to ${maskEmail(email)}.`);
+        if (/email not confirmed/i.test(m)) setFormMsg(`Please confirm your email first. We sent a link to ${maskEmail(email)}.`, "err", email);
         else if (/invalid login credentials/i.test(m)) {
           // Only reachable without the database helper: Supabase can't tell which part is wrong
           setFieldMsg("auth-login", " ");
@@ -661,7 +746,7 @@
         password,
         options: {
           data: { username },
-          emailRedirectTo: window.location.origin + "/index.html"
+          emailRedirectTo: confirmRedirectUrl()
         }
       });
 
@@ -840,11 +925,59 @@
   }
 
   // ══════════════════════════════════════════════════════════
+  //  ARRIVING FROM A CONFIRMATION EMAIL
+  // ══════════════════════════════════════════════════════════
+  function domReady() {
+    return document.readyState === "loading"
+      ? new Promise((r) => document.addEventListener("DOMContentLoaded", r, { once: true }))
+      : Promise.resolve();
+  }
+
+  // Returns true if it showed something
+  async function handleEmailLink() {
+    if (!emailLinkResult || !client()) return false;
+    const cleanUrl = () => {
+      try { history.replaceState(null, "", window.location.pathname); } catch (_) {}
+    };
+
+    // getSession() waits until supabase-js has read the token from the URL
+    const session = await getSession();
+    await domReady();
+    cleanUrl();
+
+    if (emailLinkResult.error) {
+      if (session) {
+        // Link already used, but they're logged in anyway
+        const profile = await getProfile(session.user.id);
+        openPanel("menu", { name: profile?.display_name, confirmed: true });
+      } else {
+        openPanel("link-expired");
+      }
+      return true;
+    }
+
+    if (session) {
+      const pending = localStorage.getItem("pending_display_name");
+      if (pending) {
+        await ensureProfile(session.user.id, pending);
+        localStorage.removeItem("pending_display_name");
+      }
+      const profile = await getProfile(session.user.id);
+      if (!profile?.display_name) openPanel("setup");
+      else openPanel("menu", { name: profile.display_name, confirmed: emailLinkResult.type === "signup" });
+    } else {
+      openPanel("login", { notice: "Your email is confirmed! Log in with your username and password." });
+    }
+    return true;
+  }
+
+  // ══════════════════════════════════════════════════════════
   //  AUTH PAGE (auth.html shows the panel inline)
   // ══════════════════════════════════════════════════════════
   async function initAuthPage() {
     injectAuthStyles();
     if (!client()) return;
+    if (await handleEmailLink()) return;
     const session = await getSession();
     if (!session) { render("login"); return; }
     const profile = await getProfile(session.user.id);
@@ -904,6 +1037,7 @@
     }
 
     notifyAuthChange(await getSession());
+    await handleEmailLink();
   }
 
   boot();
